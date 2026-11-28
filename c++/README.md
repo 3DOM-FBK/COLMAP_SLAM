@@ -23,7 +23,7 @@ COLMAP-SLAM runs three modules in parallel, each on its own thread:
 The data types are in [include/cslam/types.h](include/cslam/types.h): `Keyframe`, `LoopCandidate` and `OptimizedPoses`.
 
 - **In one process** (`colmap_slam`), modules are connected by a thread-safe `Channel<T>` ([include/cslam/channel.h](include/cslam/channel.h)).
-- **Standalone**, each module has its own executable and exchanges files with the others ([include/cslam/io.h](include/cslam/io.h)). For example, `cslam_odometry` writes `keyframes/*.yml.gz`, and a standalone vloop-detector will read them back with `loadKeyframes()`.
+- **Standalone**, each module has its own executable and exchanges files with the others ([include/cslam/io.h](include/cslam/io.h)). For now `cslam_odometry` writes the trajectory and the keyframe names. The files a standalone vloop-detector will read are still to be decided.
 
 Modules don't know about threads or about each other. They report results through callbacks (see `OdometryCallbacks` in [odometry_module.h](include/cslam/odometry/odometry_module.h)), and the executable decides where the results go: a channel or files.
 
@@ -79,7 +79,7 @@ This builds three executables:
 | Executable | What it runs |
 |---|---|
 | `build/colmap_odometry` | upstream colmap-odometry, built unchanged from the submodule |
-| `build/cslam_odometry` | odometry module standalone: writes trajectory and keyframes |
+| `build/cslam_odometry` | odometry module standalone: writes the trajectory and the keyframe names |
 | `build/colmap_slam` | full pipeline (for now: odometry, with the keyframes passed to a second thread) |
 
 ## Run
@@ -109,5 +109,4 @@ This is the inverse of the rig files in the top-level `calibration/` folder (use
 | File | Content |
 |---|---|
 | `trajectory.txt` | pose of every image: `image_name tx ty tz qw qx qy qz`, cam0 camera-to-world, same format as the Python version |
-| `keyframes.txt` | the same, for keyframes only |
-| `keyframes/<id>.yml.gz` | one file per keyframe: pose, intrinsics, ORB keypoints and descriptors, path to the image |
+| `keyframes.txt` | image name of every keyframe, one per line |

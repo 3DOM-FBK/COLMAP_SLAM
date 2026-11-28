@@ -4,11 +4,12 @@
 //   keyframe thread  Channel ──> vloop-detector ──loops──> pose-graph   (to do)
 //
 // Only the odometry module exists for now. The keyframe thread shows where the
-// vloop-detector will consume keyframes: for now it saves them to disk, like
-// cslam_odometry does.
+// vloop-detector will consume keyframes: for now it only writes their names
+// to keyframes.txt, like cslam_odometry does.
 //
 // Odometry runs on the main thread because OpenCV's GUI must be used from it.
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <thread>
 
@@ -22,7 +23,7 @@ int main(int argc, char** argv) {
 
     try {
         const std::filesystem::path out = args.output_dir;
-        std::filesystem::create_directories(out / "keyframes");
+        std::filesystem::create_directories(out);
         cslam::OdometryModule odometry(args.odometry);
         cslam::TrajectoryWriter trajectory((out / "trajectory.txt").string());
 
@@ -31,11 +32,10 @@ int main(int argc, char** argv) {
         cslam::Channel<cslam::KeyframePtr> keyframes(64);
 
         std::thread keyframe_thread([&] {
-            cslam::TrajectoryWriter keyframe_poses((out / "keyframes.txt").string());
+            std::ofstream keyframe_names(out / "keyframes.txt");
             while (auto kf = keyframes.pop()) {
                 // TODO: vloop-detector.process(*kf) -> Channel<LoopCandidate> -> pose-graph
-                keyframe_poses.write((*kf)->name, (*kf)->T_world_cam);
-                cslam::saveKeyframe((out / "keyframes").string(), **kf);
+                keyframe_names << (*kf)->name << '\n';
             }
         });
 

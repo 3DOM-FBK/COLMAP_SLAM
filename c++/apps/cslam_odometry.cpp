@@ -2,10 +2,9 @@
 //
 // Writes to the output folder:
 //   trajectory.txt   pose of every image (cam0, camera-to-world)
-//   keyframes.txt    pose of every keyframe, same format
-//   keyframes/       one <id>.yml.gz per keyframe (pose, intrinsics, ORB features),
-//                    the input of a standalone vloop-detector
+//   keyframes.txt    image name of every keyframe, one per line
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 #include "cslam/io.h"
@@ -17,20 +16,17 @@ int main(int argc, char** argv) {
 
     try {
         const std::filesystem::path out = args.output_dir;
-        std::filesystem::create_directories(out / "keyframes");
+        std::filesystem::create_directories(out);
         cslam::OdometryModule odometry(args.odometry);
         cslam::TrajectoryWriter trajectory((out / "trajectory.txt").string());
-        cslam::TrajectoryWriter keyframe_poses((out / "keyframes.txt").string());
+        std::ofstream keyframe_names(out / "keyframes.txt");
 
         cslam::OdometryCallbacks callbacks;
         callbacks.on_frame = [&](const cslam::FrameResult& r) {
             cslam::cli::printFrame(r);
             trajectory.write(r.name, r.T_world_cam);
         };
-        callbacks.on_keyframe = [&](cslam::KeyframePtr kf) {
-            keyframe_poses.write(kf->name, kf->T_world_cam);
-            cslam::saveKeyframe((out / "keyframes").string(), *kf);
-        };
+        callbacks.on_keyframe = [&](cslam::KeyframePtr kf) { keyframe_names << kf->name << '\n'; };
 
         odometry.run(callbacks);
         if (args.report) odometry.printTimings();
