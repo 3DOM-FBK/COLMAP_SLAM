@@ -73,12 +73,21 @@ struct NetVLAD::Impl {
         if (num_threads > 0) options.SetIntraOpNumThreads(num_threads);
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         if (cuda) {
-            OrtCUDAProviderOptions cuda_options{};
-            cuda_options.device_id = 0;
+            const OrtApi& api = Ort::GetApi();
+            OrtCUDAProviderOptionsV2* raw = nullptr;
+            Ort::ThrowOnError(api.CreateCUDAProviderOptions(&raw));
+            std::unique_ptr<OrtCUDAProviderOptionsV2, void (*)(OrtCUDAProviderOptionsV2*)> cuda_options(
+                raw, [](OrtCUDAProviderOptionsV2* p) { Ort::GetApi().ReleaseCUDAProviderOptions(p); });
             // Input sizes are fixed during a run: let cuDNN pick the fastest
-            // convolution algorithms once (during the warm-up).
-            cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
-            options.AppendExecutionProvider_CUDA(cuda_options);
+            // convolution algorithms once (during the warm-up). The GPU may be
+            // shared with the odometry's learned features (ALIKED, XFeat):
+            // memory pool grown by what is requested (not to the next power of
+            // two), and no maximum cuDNN workspace.
+            const char* keys[] = {"device_id", "arena_extend_strategy", "cudnn_conv_use_max_workspace",
+                                  "cudnn_conv_algo_search"};
+            const char* values[] = {"0", "kSameAsRequested", "0", "EXHAUSTIVE"};
+            Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cuda_options.get(), keys, values, 4));
+            options.AppendExecutionProvider_CUDA_V2(*cuda_options);
         }
         return std::make_unique<Ort::Session>(env, model_path.c_str(), options);
     }
