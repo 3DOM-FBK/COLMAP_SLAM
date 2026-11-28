@@ -82,6 +82,49 @@ On CARLA frames 100–1500 (1311 frames, 177 loop edges), each trajectory is rig
 
 An iSAM2 update takes 2.3 ms on average, 38 ms at most, after a loop. The standalone `cslam_pgo`, which optimizes everything at once, gives the same result (RMSE 2.34 m).
 
+### GNSS (optional)
+
+With `--gnss FILE`, every position in the file is read into memory at start-up. Each keyframe whose image name is in the file adds a GNSS factor to the pose graph. The file has one line per image, `image_name east north up` (ENU, metres); extra columns are ignored, the same as the Python version's format.
+
+The graph stays in the odometry world frame. One extra variable, `T_enu_world`, the pose of that frame in ENU, links the two. Each GNSS factor constrains `T_enu_world * position of the keyframe = GNSS`, with 0.5 m per axis and a robust Huber kernel. `T_enu_world` is added once at least 5 keyframes have GNSS and they aren't all on a line (at least 2 m of spread across the main direction). Its initial value comes from a rigid alignment. GNSS positions received before that are kept, then added. Besides the usual outputs, the run writes `trajectory_optimized_enu.txt`, the optimized trajectory in ENU.
+
+[tools/make_fake_gnss.py](tools/make_fake_gnss.py) makes a test file from the CARLA ground truth. It takes the left-camera position, converts it to ENU (east = x, north = −y, up = z, since CARLA is left-handed), and adds Gaussian noise (default 0.5 m):
+
+```bash
+python3 tools/make_fake_gnss.py ../assets/02_set_with_trajectory/trajectory.txt \
+    ../assets/02_set_with_trajectory/gnss_fake.txt [--sigma 0.5] [--every 1]
+```
+
+CARLA frames 100–1500. The ENU trajectory is compared with the ground truth directly, without any alignment:
+
+| | ATE RMSE | median | max |
+|---|---|---|---|
+| odometry (aligned to the ground truth) | 6.63 m | 6.15 m | 12.38 m |
+| pose graph, loops (aligned) | 2.35 m | 1.14 m | 7.97 m |
+| pose graph, loops + GNSS on every keyframe (1306), ENU, **not aligned** | **0.29 m** | 0.17 m | 2.14 m |
+| pose graph, loops + GNSS every 20 frames (67 keyframes), ENU, not aligned | 0.71 m | 0.49 m | 3.74 m |
+
+With GNSS the update takes 3.3 ms on average, 59 ms at most.
+
+### Mono: scale-aware pose graph
+
+Mono odometry has no metric scale, and the scale drifts. In colmap-odometry it shrinks steadily: on CARLA frames 100–600 the steps fall from 0.63 to below 0.001 units. So when the odometry is mono, `colmap_slam` builds the pose graph differently (`cslam_pgo --mono` does the same for a finished run):
+
+- **Nodes:** `Similarity3`, rotation, translation and scale, instead of `Pose3`. Stereo is unchanged.
+- **Odometry edges:** the relative motion with a scale ratio of 1, but the log-scale may drift by `--odom-sigma-scale` per frame (default 0.05). The translation sigma is a fraction of the step length, `--odom-rel-trans` (default 5%), because the units are arbitrary.
+- **ENU transform:** a `Similarity3` too, so it carries the global scale. Its initial value comes from an alignment that includes scale (Umeyama). GNSS then corrects the scale drift along the trajectory.
+- **Loops:** not used. Mono loops are never verified, because verification needs the stereo 3D points.
+- **Solver:** iSAM2 uses QR factorization instead of Cholesky. The relative sigmas make the system badly conditioned (Hessian eigenvalues from about 1e-4 to 1e10), and Cholesky fails with "indeterminant linear system".
+
+CARLA frames 100–600, mono, GNSS (0.5 m noise) on the 115 keyframes, compared in ENU with the ground truth, no alignment:
+
+| | RMSE | median | max |
+|---|---|---|---|
+| mono odometry (aligned with scale) | 77.7 m | 72.4 m | 122.2 m |
+| scale-aware pose graph + GNSS, ENU, not aligned | 7.5 m | **0.66 m** | 38.1 m |
+
+The large errors are in frames 400–450, where the mono odometry lost tracking and re-initialized. It created almost no keyframes there, so almost no GNSS reached the graph. Mono needs dense GNSS: with GNSS every 20 frames, only 5 keyframes have a position, and the result is unusable. In mono the keyframes come mostly from `--kf-max-gap`, because the 1 m translation threshold is in the odometry's shrinking units.
+
 ## Layout
 
 ```
@@ -104,6 +147,7 @@ c++/
 │   ├── cslam_pgo.cpp            module 3 standalone
 │   └── colmap_slam.cpp          all modules, in parallel
 ├── models/                      NetVLAD export (export_netvlad.py, Dockerfile.export)
+├── tools/make_fake_gnss.py      fake GNSS file from the CARLA ground truth
 ├── deps/                        optional local copy of the ONNX Runtime package
 └── calibration/                 CARLA, in the C++ colmap-odometry format
 ```
@@ -173,11 +217,13 @@ Run any executable with `--help` for all options:
 - **Keyframes:** `--kf-translation`, `--kf-rotation` and `--kf-max-gap` set when a new keyframe is created (defaults: 1 m, 10°, 10 frames).
 - **Verification:** `--loop-inliers` (default 20), `--loop-reproj` (RANSAC threshold, default 2 px) and `--no-verify`.
 - **Pose graph:** `--odom-sigma-rot`, `--odom-sigma-trans`, `--loop-sigma-rot`, `--loop-sigma-trans` and `--loop-cauchy` (0 turns the robust kernel off).
+- **GNSS:** `--gnss FILE`, `--gnss-sigma` (default 0.5 m) and `--gnss-huber` (default 3).
+- **Mono pose graph:** `--odom-rel-trans` (default 0.05) and `--odom-sigma-scale` (default 0.05). `cslam_pgo` also needs `--mono` for a mono run.
 
-To run the pose graph alone on the output of `colmap_slam`:
+To run the pose graph alone on the output of `colmap_slam`, with or without GNSS:
 
 ```bash
-./build/cslam_pgo output -o output --gui
+./build/cslam_pgo output -o output --gui [--gnss ../assets/02_set_with_trajectory/gnss_fake.txt]
 ```
 - **vloop-detector:** `--vloop-device cuda|cpu`, `--loop-similarity` (default 0.45, see below), `--loop-exclude` (default 30), `--vloop-scale` (NetVLAD input = keyframe image × scale, default 0.5) and `--vloop-color`. For `cslam_vloop`, also pass the odometry's `--scale`, so the NetVLAD input has the same size as in `colmap_slam`.
 
@@ -208,6 +254,7 @@ With `--gui`, the **trajectory** window shows a top view (x, z):
 | thin red line | tentative loop, between its two keyframes |
 | thick yellow line | verified loop (resection with enough inliers) |
 | blue line | trajectory after the pose graph, redrawn after each loop |
+| magenta crosses | GNSS positions used, shown in the odometry frame once aligned |
 | white dot | current position |
 
 The header shows the counts, the odometry time per frame, and the vloop-detector's time and delay. The matches window comes from colmap-odometry. Keys: `q` / `ESC` quit, `space` pause.
@@ -224,5 +271,6 @@ This is the inverse of the rig files in the top-level `calibration/` folder (use
 |---|---|
 | `trajectory.txt` | pose of every image: `image_name tx ty tz qw qx qy qz`, cam0 camera-to-world, same format as the Python version |
 | `trajectory_optimized.txt` | pose of every frame after the pose graph, same format as `trajectory.txt` |
+| `trajectory_optimized_enu.txt` | with `--gnss`: the same, in ENU |
 | `keyframes.txt` | image name of every keyframe, one per line (the line number is the keyframe id) |
 | `loops.txt` | loops: `query_id match_id query_name match_name similarity verified matches inliers tx ty tz qw qx qy qz`. The pose is `T_query_match` (`p_query = T * p_match`), and it is meaningful only when `verified` is 1 |

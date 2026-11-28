@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <thread>
 #include <variant>
 
@@ -24,14 +25,19 @@
 
 namespace {
 
-// Input of the pose-graph thread: an odometry frame or a verified loop.
+// Input of the pose-graph thread: an odometry frame, a verified loop, or the
+// GNSS position of a keyframe.
 struct FrameInput {
     std::size_t frame_index;
     std::string name;
     cv::Matx44d T_world_cam;
     bool pose_updated;
 };
-using PoseGraphInput = std::variant<FrameInput, cslam::LoopCandidate>;
+struct GnssInput {
+    std::size_t frame_index;
+    cv::Vec3d enu;
+};
+using PoseGraphInput = std::variant<FrameInput, cslam::LoopCandidate, GnssInput>;
 
 // Waits for `done`, keeping the window responsive meanwhile.
 void waitFor(const std::atomic<bool>& done, cslam::Viewer& viewer, bool gui) {
@@ -52,6 +58,7 @@ int main(int argc, char** argv) {
     cslam::OdometryOptions odometry_options;
     cslam::VLoopOptions vloop_options;
     cslam::PoseGraphOptions pgo_options;
+    std::string gnss_file;
     bool report = false;
     std::vector<std::string> positional;
     const std::string usage =
@@ -62,7 +69,7 @@ int main(int argc, char** argv) {
                            {cslam::cli::commonOptions(argc, argv, common),
                             cslam::cli::odometryOptions(argc, argv, odometry_options, report),
                             cslam::cli::vloopOptions(argc, argv, vloop_options),
-                            cslam::cli::poseGraphOptions(argc, argv, pgo_options)},
+                            cslam::cli::poseGraphOptions(argc, argv, pgo_options, gnss_file)},
                            positional, 2, 3, usage)) {
         return 1;
     }
@@ -74,12 +81,22 @@ int main(int argc, char** argv) {
     try {
         const std::filesystem::path out = common.output_dir;
         std::filesystem::create_directories(out);
+        // GNSS (optional): all positions in memory from the start, looked up by
+        // image name when a keyframe is created.
+        std::map<std::string, cv::Vec3d> gnss;
+        if (!gnss_file.empty()) {
+            gnss = cslam::readGnss(gnss_file);
+            std::cout << "GNSS: " << gnss.size() << " positions from " << gnss_file << "\n";
+        }
         cslam::OdometryModule odometry(odometry_options);
         // Load NetVLAD and initialise the GPU before the odometry starts, so the
         // first keyframes are not delayed.
         cslam::VLoopDetector vloop(vloop_options);
         vloop.warmUp(odometry.imageSize());
         std::cout << "vloop-detector: NetVLAD on " << vloop.device() << "\n";
+        // Mono has no metric scale: scale-aware (Similarity3) pose graph.
+        pgo_options.similarity = odometry.isMono();
+        if (pgo_options.similarity) std::cout << "pose graph: mono, scale-aware (Similarity3 nodes)\n";
         cslam::PoseGraph pose_graph(pgo_options);
         cslam::TrajectoryWriter trajectory((out / "trajectory.txt").string());
         std::ofstream keyframe_names(out / "keyframes.txt");
@@ -141,6 +158,7 @@ int main(int argc, char** argv) {
             try {
                 cv::TickMeter since_draw;
                 since_draw.start();
+                std::vector<cv::Vec3d> gnss_used;  // ENU, for the GUI
                 while (auto input = pose_graph_inputs.pop()) {
                     // Take everything queued, then one iSAM2 update for all of it.
                     do {
@@ -148,24 +166,42 @@ int main(int argc, char** argv) {
                             pose_graph.addFrame(f->frame_index, f->T_world_cam, f->pose_updated);
                             if (frame_names.size() <= f->frame_index) frame_names.resize(f->frame_index + 1);
                             frame_names[f->frame_index] = f->name;
+                        } else if (const auto* g = std::get_if<GnssInput>(&*input)) {
+                            pose_graph.addGnss(g->frame_index, g->enu);
+                            gnss_used.push_back(g->enu);
                         } else {
                             pose_graph.addLoop(std::get<cslam::LoopCandidate>(*input));
                         }
                     } while ((input = pose_graph_inputs.tryPop()));
 
-                    const bool loops_added = pose_graph.update();
+                    const bool big_change = pose_graph.update();
                     ++pgo_updates;
                     pgo_sum_ms += pose_graph.lastUpdateMs();
                     pgo_max_ms = std::max(pgo_max_ms, pose_graph.lastUpdateMs());
-                    viewer.setStatus("pose graph", cv::format("%zu frames, %zu loop edges, update %.1f ms",
-                                                              pose_graph.numFrames(), pose_graph.numLoops(),
-                                                              pose_graph.lastUpdateMs()));
+                    std::string status = cv::format("%zu frames, %zu loop edges, ", pose_graph.numFrames(),
+                                                    pose_graph.numLoops());
+                    if (!gnss.empty()) {
+                        status += pose_graph.gnssAligned()
+                                      ? cv::format("%zu GNSS, ", pose_graph.numGnss())
+                                      : std::string("GNSS: waiting for alignment, ");
+                    }
+                    viewer.setStatus("pose graph", status + cv::format("update %.1f ms",
+                                                                       pose_graph.lastUpdateMs()));
                     // Redraw the optimized trajectory after a loop, or every 0.5 s.
                     since_draw.stop();
-                    if (common.gui && (loops_added || since_draw.getTimeSec() > 0.5)) {
+                    if (common.gui && (big_change || since_draw.getTimeSec() > 0.5)) {
                         std::vector<cv::Matx44d> poses;
                         for (const auto& [frame, T] : pose_graph.estimate()) poses.push_back(T);
                         viewer.setOptimized(poses);
+                        if (pose_graph.gnssAligned()) {  // GNSS in the odometry world frame
+                            const cv::Matx44d T_world_enu = pose_graph.T_enu_world().inv();
+                            std::vector<cv::Vec3d> world;
+                            for (const auto& p : gnss_used) {
+                                const cv::Vec4d q = T_world_enu * cv::Vec4d(p[0], p[1], p[2], 1.0);
+                                world.emplace_back(q[0], q[1], q[2]);
+                            }
+                            viewer.setGnss(world);
+                        }
                         since_draw.reset();
                     }
                     since_draw.start();
@@ -187,6 +223,11 @@ int main(int argc, char** argv) {
             cslam::cli::printFrame(r);
             trajectory.write(r.name, r.T_world_cam);
             pose_graph_inputs.push(FrameInput{r.frame_index, r.name, r.T_world_cam, r.pose_updated});
+            if (r.is_keyframe) {
+                if (const auto it = gnss.find(r.name); it != gnss.end()) {
+                    pose_graph_inputs.push(GnssInput{r.frame_index, it->second});
+                }
+            }
             if (common.gui) {
                 viewer.addFrame(r);
                 viewer.show();
@@ -219,6 +260,12 @@ int main(int argc, char** argv) {
             cslam::TrajectoryWriter writer((out / "trajectory_optimized.txt").string());
             for (const auto& [frame, T] : optimized) writer.write(frame_names[frame], T);
         }
+        if (pose_graph.gnssAligned()) {
+            cslam::TrajectoryWriter writer((out / "trajectory_optimized_enu.txt").string());
+            for (const auto& [frame, T] : pose_graph.estimateEnu()) writer.write(frame_names[frame], T);
+        } else if (!gnss.empty()) {
+            std::cout << "GNSS: not used (too few keyframes with GNSS, or all on a line)\n";
+        }
 
         if (report) odometry.printTimings();
         const double n = std::max<double>(vloop.size(), 1);
@@ -228,10 +275,11 @@ int main(int argc, char** argv) {
                                 delay_sum_ms / n, delay_max_ms);
         std::cout << cv::format("vloop-detector: %zu verified loops, %.1f MB of keyframe data in memory\n",
                                 vloop.verifiedLoops().size(), vloop.memoryBytes() / 1e6);
-        std::cout << cv::format("pose graph: %zu frames, %zu loop edges, %zu updates, %.1f ms mean, "
-                                "%.1f ms max\n",
-                                pose_graph.numFrames(), pose_graph.numLoops(), pgo_updates,
-                                pgo_sum_ms / std::max<std::size_t>(pgo_updates, 1), pgo_max_ms);
+        std::cout << cv::format("pose graph: %zu frames, %zu loop edges, %zu GNSS, %zu updates, "
+                                "%.1f ms mean, %.1f ms max\n",
+                                pose_graph.numFrames(), pose_graph.numLoops(), pose_graph.numGnss(),
+                                pgo_updates, pgo_sum_ms / std::max<std::size_t>(pgo_updates, 1),
+                                pgo_max_ms);
         std::cout << "Done. Results in " << out << "\n";
         if (common.gui) {
             std::vector<cv::Matx44d> poses;

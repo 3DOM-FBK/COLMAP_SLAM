@@ -4,7 +4,9 @@
 #pragma once
 
 #include <fstream>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cslam/types.h"
@@ -49,6 +51,10 @@ private:
 
 // Reads a file written by TrajectoryWriter: (image name, T_world_cam) per line.
 std::vector<std::pair<std::string, cv::Matx44d>> readTrajectory(const std::string& path);
+
+// GNSS positions, one per line: image_name east north up (ENU, metres). Extra
+// columns are ignored; '#' lines skipped. Same format as the Python version.
+std::map<std::string, cv::Vec3d> readGnss(const std::string& path);
 
 // One name per line (e.g. keyframes.txt); empty lines and '#' lines skipped.
 std::vector<std::string> readNames(const std::string& path);

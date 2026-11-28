@@ -160,6 +160,22 @@ std::vector<std::pair<std::string, cv::Matx44d>> readTrajectory(const std::strin
     return poses;
 }
 
+std::map<std::string, cv::Vec3d> readGnss(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot read " + path);
+    std::map<std::string, cv::Vec3d> gnss;
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream s(line);
+        std::string name;
+        double e, n, u;
+        if (!(s >> name >> e >> n >> u)) throw std::runtime_error("Bad line in " + path + ": " + line);
+        gnss[name] = {e, n, u};
+    }
+    return gnss;
+}
+
 std::vector<std::string> readNames(const std::string& path) {
     std::ifstream file(path);
     if (!file) throw std::runtime_error("Cannot read " + path);
@@ -175,7 +191,8 @@ std::vector<std::string> readNames(const std::string& path) {
 
 TrajectoryWriter::TrajectoryWriter(const std::string& path) : file_(path) {
     if (!file_) throw std::runtime_error("Cannot write " + path);
-    file_ << "# image_name tx ty tz qw qx qy qz\n" << std::fixed << std::setprecision(6);
+    // 9 decimals: mono steps can be tiny (arbitrary units, scale drift).
+    file_ << "# image_name tx ty tz qw qx qy qz\n" << std::fixed << std::setprecision(9);
 }
 
 void TrajectoryWriter::write(const std::string& name, const cv::Matx44d& T_world_cam) {

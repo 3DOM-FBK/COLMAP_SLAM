@@ -23,14 +23,23 @@ namespace fs = std::filesystem;
 int main(int argc, char** argv) {
     cslam::cli::CommonArgs common;
     cslam::PoseGraphOptions pgo_options;
+    std::string gnss_file;
     std::vector<std::string> positional;
     const std::string usage =
         std::string(" <slam_output_dir> [options]\n\n"
-                    "  slam_output_dir    folder with trajectory.txt and loops.txt\n") +
+                    "  slam_output_dir    folder with trajectory.txt, loops.txt and (for --gnss)\n"
+                    "                     keyframes.txt\n"
+                    "  --mono             the run was mono: scale-aware pose graph\n") +
         cslam::cli::kCommonUsage + cslam::cli::kPoseGraphUsage;
+    const cslam::cli::OptionParser mono_option = [&](const std::string& arg, int&) {
+        if (arg != "--mono") return false;
+        pgo_options.similarity = true;
+        return true;
+    };
     if (!cslam::cli::parse(argc, argv,
                            {cslam::cli::commonOptions(argc, argv, common),
-                            cslam::cli::poseGraphOptions(argc, argv, pgo_options)},
+                            cslam::cli::poseGraphOptions(argc, argv, pgo_options, gnss_file),
+                            mono_option},
                            positional, 1, 1, usage)) {
         return 1;
     }
@@ -85,6 +94,19 @@ int main(int argc, char** argv) {
             pose_graph.addFrame(i, trajectory[i].second, !kept);
         }
         for (const auto& loop : loops) pose_graph.addLoop(loop);
+        // GNSS of the keyframes, as in colmap_slam.
+        std::vector<cv::Vec3d> gnss_used;
+        if (!gnss_file.empty()) {
+            const auto gnss = cslam::readGnss(gnss_file);
+            for (const auto& name : cslam::readNames((input / "keyframes.txt").string())) {
+                const auto g = gnss.find(name);
+                const auto f = frame_of.find(name);
+                if (g == gnss.end() || f == frame_of.end()) continue;
+                pose_graph.addGnss(f->second, g->second);
+                gnss_used.push_back(g->second);
+            }
+            std::cout << "GNSS: " << gnss_used.size() << " keyframes with a position\n";
+        }
         pose_graph.update();
         timer.stop();
         std::cout << cv::format("Optimized in %.1f ms (%zu loop edges)\n", timer.getTimeMilli(),
@@ -96,6 +118,12 @@ int main(int argc, char** argv) {
         {
             cslam::TrajectoryWriter writer((out / "trajectory_optimized.txt").string());
             for (const auto& [frame, T] : optimized) writer.write(trajectory[frame].first, T);
+        }
+        if (pose_graph.gnssAligned()) {
+            cslam::TrajectoryWriter writer((out / "trajectory_optimized_enu.txt").string());
+            for (const auto& [frame, T] : pose_graph.estimateEnu()) writer.write(trajectory[frame].first, T);
+        } else if (!gnss_used.empty()) {
+            std::cout << "GNSS: not used (too few keyframes with GNSS, or all on a line)\n";
         }
         std::cout << "Done. Results in " << out << "\n";
 
@@ -118,6 +146,15 @@ int main(int argc, char** argv) {
             std::vector<cv::Matx44d> poses;
             for (const auto& [frame, T] : optimized) poses.push_back(T);
             viewer.setOptimized(poses);
+            if (pose_graph.gnssAligned()) {
+                const cv::Matx44d T_world_enu = pose_graph.T_enu_world().inv();
+                std::vector<cv::Vec3d> world;
+                for (const auto& p : gnss_used) {
+                    const cv::Vec4d q = T_world_enu * cv::Vec4d(p[0], p[1], p[2], 1.0);
+                    world.emplace_back(q[0], q[1], q[2]);
+                }
+                viewer.setGnss(world);
+            }
             viewer.show();
             cslam::cli::waitForKey();
         }

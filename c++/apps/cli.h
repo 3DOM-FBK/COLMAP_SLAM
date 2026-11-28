@@ -8,6 +8,7 @@
 
 #include <opencv2/highgui.hpp>
 
+#include "cslam/io.h"
 #include "cslam/odometry/odometry_module.h"
 #include "cslam/pgo/pose_graph.h"
 #include "cslam/vloop/vloop_detector.h"
@@ -53,7 +54,14 @@ inline const char* kPoseGraphUsage =
     "  --odom-sigma-trans T  odometry translation, m (default 0.05)\n"
     "  --loop-sigma-rot R    loop rotation, rad (default 0.02)\n"
     "  --loop-sigma-trans T  loop translation, m (default 0.1)\n"
-    "  --loop-cauchy C       robust kernel scale for loops, 0 = none (default 1)\n";
+    "  --loop-cauchy C       robust kernel scale for loops, 0 = none (default 1)\n"
+    "  --gnss FILE           GNSS positions of the images (image_name east north up),\n"
+    "                        used for the keyframes that have one\n"
+    "  --gnss-sigma S        GNSS position, m (default 0.5)\n"
+    "  --gnss-huber H        robust kernel scale for GNSS, 0 = none (default 3)\n"
+    "  mono only (scale-aware pose graph, automatic in colmap_slam for mono):\n"
+    "  --odom-rel-trans F    odometry translation sigma, fraction of the step (default 0.05)\n"
+    "  --odom-sigma-scale S  per-frame drift of the log-scale (default 0.05)\n";
 
 // Parses one option at argv[i]; advances i past its value. Returns false if
 // `arg` is not one of these options.
@@ -113,10 +121,16 @@ inline OptionParser vloopOptions(int argc, char** argv, VLoopOptions& o) {
     };
 }
 
-inline OptionParser poseGraphOptions(int argc, char** argv, PoseGraphOptions& o) {
-    return [=, &o](const std::string& arg, int& i) {
+inline OptionParser poseGraphOptions(int argc, char** argv, PoseGraphOptions& o,
+                                     std::string& gnss_file) {
+    return [=, &o, &gnss_file](const std::string& arg, int& i) {
         const bool v = i + 1 < argc;
-        if (arg == "--odom-sigma-rot" && v) o.odom_sigma_rot = std::stod(argv[++i]);
+        if (arg == "--gnss" && v) gnss_file = argv[++i];
+        else if (arg == "--gnss-sigma" && v) o.gnss_sigma = std::stod(argv[++i]);
+        else if (arg == "--gnss-huber" && v) o.gnss_huber = std::stod(argv[++i]);
+        else if (arg == "--odom-rel-trans" && v) o.odom_rel_trans = std::stod(argv[++i]);
+        else if (arg == "--odom-sigma-scale" && v) o.odom_sigma_scale = std::stod(argv[++i]);
+        else if (arg == "--odom-sigma-rot" && v) o.odom_sigma_rot = std::stod(argv[++i]);
         else if (arg == "--odom-sigma-trans" && v) o.odom_sigma_trans = std::stod(argv[++i]);
         else if (arg == "--loop-sigma-rot" && v) o.loop_sigma_rot = std::stod(argv[++i]);
         else if (arg == "--loop-sigma-trans" && v) o.loop_sigma_trans = std::stod(argv[++i]);

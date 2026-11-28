@@ -16,6 +16,7 @@ const cv::Scalar kKeyframe(0, 165, 255);
 const cv::Scalar kLoop(0, 0, 255);
 const cv::Scalar kVerifiedLoop(0, 230, 255);
 const cv::Scalar kOptimized(255, 150, 40);
+const cv::Scalar kGnss(255, 0, 255);
 const cv::Scalar kCurrent(255, 255, 255);
 const cv::Scalar kText(230, 230, 230);
 }  // namespace
@@ -43,6 +44,14 @@ void Viewer::setOptimized(const std::vector<cv::Matx44d>& T_world_cam) {
     for (const auto& T : T_world_cam) xz.emplace_back(T(0, 3), T(2, 3));
     std::lock_guard<std::mutex> lock(mutex_);
     optimized_ = std::move(xz);
+}
+
+void Viewer::setGnss(const std::vector<cv::Vec3d>& world_positions) {
+    std::vector<cv::Point2d> xz;
+    xz.reserve(world_positions.size());
+    for (const auto& p : world_positions) xz.emplace_back(p[0], p[2]);
+    std::lock_guard<std::mutex> lock(mutex_);
+    gnss_ = std::move(xz);
 }
 
 void Viewer::setStatus(const std::string& key, const std::string& text) {
@@ -87,6 +96,7 @@ cv::Mat Viewer::render() const {
                      verified ? 2 : 1, cv::LINE_AA);
         }
     }
+    for (const auto& p : gnss_) cv::drawMarker(canvas, px(p), kGnss, cv::MARKER_CROSS, 5, 1);
     for (size_t i = 1; i < optimized_.size(); ++i) {
         cv::line(canvas, px(optimized_[i - 1]), px(optimized_[i]), kOptimized, 2, cv::LINE_AA);
     }
@@ -103,6 +113,7 @@ cv::Mat Viewer::render() const {
                     frames_.size(), keyframes_.size(), loops_.size(), num_verified, frame_ms_),
          kText);
     for (const auto& [key, s] : status_) text(key + ": " + s, kText);
+    if (!gnss_.empty()) text(cv::format("magenta crosses: %zu GNSS positions", gnss_.size()), kGnss);
 
     // Legend
     const int ly = size_ + legend_h / 2;

@@ -6,6 +6,7 @@
 //   loops       thin red line between the two keyframes of a tentative loop,
 //               thick yellow line when the loop is verified (resection)
 //   optimized   blue line: trajectory after pose-graph optimization
+//   gnss        magenta crosses: GNSS positions used by the pose graph
 //
 // The add*() functions are thread-safe (e.g. loops arrive from the
 // vloop-detector thread). show() calls cv::imshow, so call it from the main
@@ -33,6 +34,9 @@ public:
     // Trajectory from the pose graph (T_world_cam of every frame), drawn in
     // blue over the odometry. Replaces the previous one.
     void setOptimized(const std::vector<cv::Matx44d>& T_world_cam);
+    // GNSS positions used by the pose graph, already in the odometry world
+    // frame (magenta crosses). Replaces the previous ones.
+    void setGnss(const std::vector<cv::Vec3d>& world_positions);
     // Free-text status line, e.g. "vloop: 120 keyframes, 35 ms".
     void setStatus(const std::string& key, const std::string& text);
 
@@ -47,6 +51,7 @@ private:
     std::map<KeyframeId, cv::Point2d> keyframes_;  // x, z of cam0
     std::vector<LoopCandidate> loops_;
     std::vector<cv::Point2d> optimized_;           // x, z of cam0 after the pose graph
+    std::vector<cv::Point2d> gnss_;                // x, z of the GNSS positions
     std::map<std::string, std::string> status_;
     double frame_ms_ = 0.0;                        // smoothed odometry time per frame
 };
