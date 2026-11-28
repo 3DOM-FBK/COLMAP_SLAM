@@ -43,7 +43,17 @@ This works with tag `0.2.0`, but it depends on colmap-odometry's internal functi
 2. **Memory:** it keeps only the descriptor (16 KB per keyframe). The keyframe itself is released as soon as the descriptor is computed.
 3. **Search:** it compares the new descriptor with every older keyframe except the last 30 (cosine similarity). If the best similarity is at least `--loop-similarity`, it reports a *tentative* loop, `LoopCandidate::verified = false`. Geometric verification is not implemented yet.
 
-NetVLAD runs on the GPU through [ONNX Runtime](https://onnxruntime.ai/) (CUDA), with the CPU as a fallback. In `colmap_slam` it runs on its own thread, so the odometry never waits for it. A keyframe reaches the vloop-detector a few tens of milliseconds after the odometry publishes it, as long as NetVLAD is faster than the keyframe rate. The delay is printed at the end of the run and shown in the GUI.
+NetVLAD runs on the GPU through [ONNX Runtime](https://onnxruntime.ai/) (CUDA). Its input is the keyframe image downsampled by `--vloop-scale` (default 0.5). For example, with odometry `--scale 0.5` the 1920×1080 images become 960×540 keyframes and a 480×270 NetVLAD input. If there is no GPU, or no NVIDIA driver in the container, it prints the reason and runs on the CPU. `--vloop-device cpu` forces the CPU.
+
+In `colmap_slam` the vloop-detector runs on its own thread, so the odometry never waits for it. Frames 100–600 of the CARLA dataset (RTX 3050 Laptop, a keyframe on almost every frame):
+
+| | GPU (CUDA) | CPU fallback |
+|---|---|---|
+| NetVLAD + search, per keyframe | 24 ms | 190–210 ms |
+| delay from keyframe publication to loop check, mean / max | 43 ms / 156 ms | grows without bound (seconds) |
+| odometry, per frame | 26 ms (28 ms when run alone) | slowed by sharing the CPU |
+
+On the GPU the vloop-detector keeps up with the odometry, about one keyframe behind. On the CPU it only keeps up with fewer keyframes, for example with a larger `--kf-translation`. The delay is printed at the end of the run and shown in the GUI.
 
 No C++ NetVLAD is maintained upstream, so the model is exported once from PyTorch to ONNX, as described below.
 
@@ -82,7 +92,7 @@ docker build -t colmap-slam-cpp .
 ./run_docker.sh            # mounts the whole repository at /workspace, starts in /workspace/c++
 ```
 
-The image is based on CUDA 12 + cuDNN 9 and includes ONNX Runtime with GPU support. To use the GPU, the host needs an NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/). `run_docker.sh` adds `--device nvidia.com/gpu=all` when it finds `nvidia-smi`. Use `GPU_FLAGS="--gpus all" ./run_docker.sh` on older Docker versions, or `GPU_FLAGS="" ./run_docker.sh` to run without a GPU.
+The image is based on CUDA 12 + cuDNN 9 and includes ONNX Runtime with GPU support. The build downloads the ONNX Runtime GPU package (~260 MB) from NuGet, which can be slow. To build offline or faster, put a copy in `deps/Microsoft.ML.OnnxRuntime.Gpu.Linux.1.20.1.nupkg`; its checksum is verified either way. To use the GPU, the host needs an NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/). `run_docker.sh` adds `--device nvidia.com/gpu=all` when it finds `nvidia-smi`. Use `GPU_FLAGS="--gpus all" ./run_docker.sh` on older Docker versions, or `GPU_FLAGS="" ./run_docker.sh` to run without a GPU.
 
 Inside the container:
 
@@ -126,7 +136,7 @@ On the CARLA dataset, frames 100 to 600:
 `cslam_odometry` takes the same arguments, without the vloop-detector options. To run the vloop-detector alone on the result of an odometry run:
 
 ```bash
-./build/cslam_vloop ../assets/02_set_with_trajectory/images output -o output --gui
+./build/cslam_vloop ../assets/02_set_with_trajectory/images output --scale 0.5 -o output --gui
 ```
 
 Run any executable with `--help` for all options:
@@ -134,7 +144,21 @@ Run any executable with `--help` for all options:
 - **Odometry:** `--scale`, `--pnp`, `--features`, `--sequential`, `--single-core` and `--report` are passed to colmap-odometry.
 - **Frame interval:** `--first-frame` and `--last-frame` process only that part of the sequence (0-based indices in `cam0/`, inclusive).
 - **Keyframes:** `--kf-translation`, `--kf-rotation` and `--kf-max-gap` set when a new keyframe is created (defaults: 1 m, 10°, 10 frames).
-- **vloop-detector:** `--vloop-device cuda|cpu`, `--loop-similarity` (default 0.6), `--loop-exclude` (default 30), `--vloop-width` (NetVLAD input width, default 640) and `--vloop-color`.
+- **vloop-detector:** `--vloop-device cuda|cpu`, `--loop-similarity` (default 0.45, see below), `--loop-exclude` (default 30), `--vloop-scale` (NetVLAD input = keyframe image × scale, default 0.5) and `--vloop-color`. For `cslam_vloop`, also pass the odometry's `--scale`, so the NetVLAD input has the same size as in `colmap_slam`.
+
+### Loop threshold
+
+The default `--loop-similarity 0.45` comes from the CARLA sequence, frames 100–1500, compared with the ground truth. I counted a tentative loop as true when the two keyframes are within 10 m of each other:
+
+| Threshold | Tentative loops | True | False |
+|---|---|---|---|
+| 0.40 | 293 | 286 | 7 |
+| 0.42 | 261 | 258 | 3 |
+| **0.45** | **196** | **196** | **0** |
+| 0.50 | 82 | 82 | 0 |
+| 0.60 | 0 | 0 | 0 |
+
+Even true revisits score only up to about 0.59 here, because NetVLAD was trained on real street images, not on synthetic ones. Check the threshold again on other datasets. Revisits driven in the opposite direction are never found, since the forward camera sees a different view.
 
 The dataset folder must contain `cam0/`, and `cam1/` for stereo, with matching image names. Without `cam1/`, the odometry runs in mono mode, and the scale is arbitrary.
 

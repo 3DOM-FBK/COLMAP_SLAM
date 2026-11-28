@@ -1,0 +1,4 @@
+# Optional local copies of large downloads, used by the Dockerfile when present
+# (see ../README.md). Not committed.
+*
+!.gitignore

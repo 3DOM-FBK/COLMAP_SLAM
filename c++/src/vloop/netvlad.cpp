@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <dlfcn.h>
+
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/imgproc.hpp>
 
@@ -13,9 +15,26 @@ namespace cslam {
 
 namespace {
 
-bool cudaAvailable() {
+bool cudaProviderBuilt() {
     const std::vector<std::string> providers = Ort::GetAvailableProviders();
     return std::find(providers.begin(), providers.end(), "CUDAExecutionProvider") != providers.end();
+}
+
+// True if the NVIDIA driver is loaded and sees at least one GPU. Checked before
+// creating a CUDA session, because ONNX Runtime's CUDA provider crashes
+// (instead of reporting an error) when there is no driver, e.g. a container
+// started without the GPU.
+bool cudaDevicePresent() {
+    void* driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!driver) return false;
+    using InitFn = int (*)(unsigned int);
+    using CountFn = int (*)(int*);
+    const auto init = reinterpret_cast<InitFn>(dlsym(driver, "cuInit"));
+    const auto count = reinterpret_cast<CountFn>(dlsym(driver, "cuDeviceGetCount"));
+    int devices = 0;
+    const bool ok = init && count && init(0) == 0 && count(&devices) == 0 && devices > 0;
+    dlclose(driver);
+    return ok;
 }
 
 }  // namespace
@@ -43,8 +62,11 @@ struct NetVLAD::Impl {
 
     std::unique_ptr<Ort::Session> makeSession(const std::string& model_path, bool cuda,
                                               int num_threads) {
-        if (cuda && !cudaAvailable()) {
+        if (cuda && !cudaProviderBuilt()) {
             throw Ort::Exception("this ONNX Runtime build has no CUDA provider", ORT_FAIL);
+        }
+        if (cuda && !cudaDevicePresent()) {
+            throw Ort::Exception("no NVIDIA driver or GPU found", ORT_FAIL);
         }
         Ort::SessionOptions options;
         options.SetInterOpNumThreads(1);

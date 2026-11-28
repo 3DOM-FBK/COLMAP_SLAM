@@ -1,4 +1,5 @@
-# COLMAP-SLAM, C++ version: build container with OpenCV, Eigen and PoseLib.
+# COLMAP-SLAM, C++ version: build container with OpenCV, Eigen, PoseLib and
+# ONNX Runtime with CUDA (NetVLAD on the GPU, CPU fallback without a GPU).
 # Based on third_party/colmap-odometry/c++/Dockerfile (the ROS version will
 # have its own image, colmap-slam-ros, in ros/).
 #
@@ -6,9 +7,12 @@
 #   docker build -t colmap-slam-cpp .
 #
 # Run with ./run_docker.sh. It mounts the whole repository (the C++ code needs
-# third_party/colmap-odometry) at /workspace and starts in /workspace/c++.
+# third_party/colmap-odometry) at /workspace and starts in /workspace/c++, and
+# passes the GPU to the container when the host has one.
 
-FROM ubuntu:24.04
+# CUDA 12 + cuDNN 9 runtime: what the ONNX Runtime 1.20 CUDA provider needs.
+# The image also works without a GPU (NetVLAD then runs on the CPU).
+FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
 
 # Avoid interactive prompts during apt installs
 ENV DEBIAN_FRONTEND=noninteractive
@@ -33,22 +37,32 @@ RUN git clone --depth 1 --branch ${POSELIB_VERSION} https://github.com/PoseLib/P
     && cmake --install /tmp/PoseLib/build \
     && rm -rf /tmp/PoseLib
 
-# 3. ONNX Runtime (CPU) C++ library, for NetVLAD in the vloop-detector. Taken
-#    from the official NuGet package (pinned version and checksum), which ships
-#    the Linux x64 library and the C/C++ headers.
+# 3. ONNX Runtime C++ library with the CUDA provider, for NetVLAD in the
+#    vloop-detector. Taken from the official NuGet package (pinned version and
+#    checksum), which ships the Linux x64 libraries and the C/C++ headers. The
+#    package is ~260 MB and NuGet can be slow: if deps/ holds a copy
+#    (deps/Microsoft.ML.OnnxRuntime.Gpu.Linux.<version>.nupkg), it is used
+#    instead of downloading it. The checksum is verified either way.
 ARG ONNXRUNTIME_VERSION=1.20.1
-ARG ONNXRUNTIME_SHA256=9c32108e9a1c78b090a95c2a219f244dd5f067d4caf68fb0f967103f3f20839c
+ARG ONNXRUNTIME_SHA256=02b829019e5624d4464b0debc7b484d2ef9b4b4015a07ed02f48e183a845d4ea
+COPY deps/ /tmp/deps/
 RUN apt-get update && apt-get install -y --no-install-recommends curl unzip \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -sSL -o /tmp/ort.nupkg \
-        https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/${ONNXRUNTIME_VERSION} \
-    && echo "${ONNXRUNTIME_SHA256}  /tmp/ort.nupkg" | sha256sum -c - \
-    && unzip -q /tmp/ort.nupkg 'build/native/include/*' 'runtimes/linux-x64/native/*' -d /tmp/ort \
+    && PKG=/tmp/deps/Microsoft.ML.OnnxRuntime.Gpu.Linux.${ONNXRUNTIME_VERSION}.nupkg \
+    && if [ ! -f "$PKG" ]; then \
+           curl -sSL -o "$PKG" \
+               https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.Gpu.Linux/${ONNXRUNTIME_VERSION}; \
+       fi \
+    && echo "${ONNXRUNTIME_SHA256}  $PKG" | sha256sum -c - \
+    && unzip -q "$PKG" 'buildTransitive/native/include/*' \
+        'runtimes/linux-x64/native/libonnxruntime.so' \
+        'runtimes/linux-x64/native/libonnxruntime_providers_shared.so' \
+        'runtimes/linux-x64/native/libonnxruntime_providers_cuda.so' -d /tmp/ort \
     && mkdir -p /usr/local/include/onnxruntime \
-    && cp /tmp/ort/build/native/include/*.h /usr/local/include/onnxruntime/ \
+    && cp /tmp/ort/buildTransitive/native/include/*.h /usr/local/include/onnxruntime/ \
     && cp /tmp/ort/runtimes/linux-x64/native/*.so /usr/local/lib/ \
     && ldconfig \
-    && rm -rf /tmp/ort /tmp/ort.nupkg
+    && rm -rf /tmp/ort /tmp/deps
 
 # 4. Dependencies of the pose-graph module go here when it is implemented.
 

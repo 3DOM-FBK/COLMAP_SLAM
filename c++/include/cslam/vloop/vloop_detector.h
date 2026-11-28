@@ -24,7 +24,9 @@ struct VLoopOptions {
     // this factor, e.g. 960 x 540 keyframes -> 480 x 270 with 0.5.
     double image_scale = 0.5;
     int num_threads = 4;           // CPU threads, when running on the CPU (0 = all cores)
-    double min_similarity = 0.6;   // cosine similarity for a tentative loop
+    // Cosine similarity for a tentative loop. 0.45 is calibrated on the CARLA
+    // sequence (frames 100-1500): true loops 0.33-0.59, wrong matches <= 0.435.
+    double min_similarity = 0.45;
     int exclude_recent = 30;       // never match the last N keyframes
     // Use the colour image from Keyframe::image_path instead of the grayscale
     // Keyframe::image in memory (NetVLAD was trained on colour images).

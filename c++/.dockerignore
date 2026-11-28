@@ -1,0 +1,4 @@
+# Only deps/ is needed in the Docker build context (the code is mounted at run time).
+*
+!deps/
+deps/.gitignore

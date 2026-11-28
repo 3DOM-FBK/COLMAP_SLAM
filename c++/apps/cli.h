@@ -38,7 +38,7 @@ inline const char* kVLoopUsage =
     "  --vloop-device D   cuda (default, CPU fallback if no GPU) or cpu\n"
     "  --vloop-scale S    NetVLAD input = keyframe image resized by S (default 0.5)\n"
     "  --vloop-threads N  NetVLAD CPU threads, on the CPU (default 4, 0 = all cores)\n"
-    "  --loop-similarity S  cosine similarity for a tentative loop (default 0.6)\n"
+    "  --loop-similarity S  cosine similarity for a tentative loop (default 0.45)\n"
     "  --loop-exclude N   never match the last N keyframes (default 30)\n"
     "  --vloop-color      NetVLAD on the colour image read from disk (default: the\n"
     "                     grayscale keyframe image in memory)\n";

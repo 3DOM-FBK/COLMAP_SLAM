@@ -45,7 +45,7 @@ set_property(SOURCE src/odometry/odometry_module.cpp APPEND PROPERTY
 # Module 2: vloop-detector (NetVLAD global descriptors, tentative loops).
 add_library(cslam_vloop_module src/vloop/netvlad.cpp src/vloop/vloop_detector.cpp)
 target_include_directories(cslam_vloop_module PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
-target_link_libraries(cslam_vloop_module PUBLIC cslam_core PRIVATE ${ONNXRUNTIME_LIBRARY})
+target_link_libraries(cslam_vloop_module PUBLIC cslam_core PRIVATE ${ONNXRUNTIME_LIBRARY} ${CMAKE_DL_LIBS})
 
 # Module 3 (pose-graph optimization): to do.
 
