@@ -59,6 +59,15 @@ struct OdometryModule::Impl {
         dataset = options.dataset_dir;
         names = co::listImages(dataset / "cam0");
         if (names.empty()) throw std::runtime_error("No images found in " + (dataset / "cam0").string());
+        const int count = static_cast<int>(names.size());
+        const int last = options.last_frame < 0 ? count - 1 : std::min(options.last_frame, count - 1);
+        if (options.first_frame < 0 || options.first_frame > last) {
+            throw std::runtime_error("Frame interval " + std::to_string(options.first_frame) + ".." +
+                                     std::to_string(options.last_frame) + " is outside 0.." +
+                                     std::to_string(count - 1));
+        }
+        first_index = static_cast<std::size_t>(options.first_frame);
+        names = std::vector<std::string>(names.begin() + first_index, names.begin() + last + 1);
         mono = co::listImages(dataset / "cam1").empty();
         if (!mono && options.rig_file.empty()) {
             throw std::runtime_error("cam1/ found (stereo): a camera rig file is required");
@@ -110,7 +119,8 @@ struct OdometryModule::Impl {
 
     OdometryOptions options;
     std::filesystem::path dataset;
-    std::vector<std::string> names;
+    std::vector<std::string> names;  // images to process (the selected interval)
+    std::size_t first_index = 0;     // index of names[0] in the whole sequence
     bool mono = false;
     co::PnPSolver solver = co::PnPSolver::OpenCV;
     co::Calibration calib;
@@ -134,30 +144,34 @@ void OdometryModule::stop() { impl_->stop_requested = true; }
 
 bool OdometryModule::isMono() const { return impl_->mono; }
 
+cv::Size OdometryModule::imageSize() const {
+    const cv::Mat first = cv::imread((impl_->dataset / "cam0" / impl_->names.front()).string(),
+                                     cv::IMREAD_GRAYSCALE);
+    if (first.empty()) return {};
+    return {cvRound(first.cols * impl_->options.scale), cvRound(first.rows * impl_->options.scale)};
+}
+
 void OdometryModule::printTimings() const { impl_->timings.print("frame total"); }
 
 std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
     Impl& m = *impl_;
     const OdometryOptions& o = m.options;
-    std::cout << "Images: " << m.names.size() << ", scale: " << o.scale << ", mode: "
+    std::cout << "Images: " << m.names.size() << " (" << m.names.front() << " .. "
+              << m.names.back() << "), scale: " << o.scale << ", mode: "
               << (m.mono ? "mono (arbitrary scale)" : "stereo") << ", PnP: " << o.pnp
               << ", ORB features: " << o.num_features << "\n";
 
     const std::string matches_window = m.mono ? "temporal matches (cam0 n-1 | cam0 n)"
                                               : "stereo matches (cam0 | cam1)";
-    if (o.gui) {
-        cv::namedWindow(matches_window, cv::WINDOW_NORMAL);
-        cv::namedWindow("trajectory", cv::WINDOW_AUTOSIZE);
-    }
-    std::vector<cv::Point2d> trajectory_xz{{0.0, 0.0}};
+    if (o.gui) cv::namedWindow(matches_window, cv::WINDOW_NORMAL);
     bool paused = false;
-    double fps = 0.0;
     std::size_t processed = 0;
 
     for (std::size_t i = 0; i < m.names.size() && !m.stop_requested; ++i) {
         const std::string& name = m.names[i];
         cv::TickMeter timer;
         timer.start();
+        const int64 start_ticks = cv::getTickCount();
 
         co::Frame frame;
         if (!co::loadFrame(m.dataset, name, o.scale, m.mono, o.parallel_cameras, *m.orb0, *m.orb1,
@@ -169,7 +183,8 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
         ++processed;
 
         FrameResult r;
-        r.frame_index = i;
+        r.time_ms = (cv::getTickCount() - start_ticks) * 1000.0 / cv::getTickFrequency();
+        r.frame_index = m.first_index + i;
         r.name = name;
         r.T_world_cam = step.T_world_cam;
         r.pose_updated = step.pose_updated;
@@ -203,12 +218,8 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
 
         timer.stop();
         m.timings.add("frame total", timer.getTimeMilli());
-        const double frame_fps = 1.0 / timer.getTimeSec();
-        fps = (fps == 0.0) ? frame_fps : 0.9 * fps + 0.1 * frame_fps;
 
         if (!o.gui) continue;
-        if (r.pose_updated) trajectory_xz.emplace_back(r.T_world_cam(0, 3), r.T_world_cam(2, 3));
-        cv::imshow("trajectory", co::drawTrajectory(trajectory_xz, fps));
         const int key = paused ? cv::waitKey(0)
                                : (o.delay_ms > 0 ? cv::waitKey(o.delay_ms) : cv::pollKey());
         if (key == ' ') paused = !paused;

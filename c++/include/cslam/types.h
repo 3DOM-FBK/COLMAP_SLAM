@@ -48,9 +48,12 @@ using KeyframePtr = std::shared_ptr<const Keyframe>;
 struct LoopCandidate {
     KeyframeId query = 0;
     KeyframeId match = 0;
-    cv::Matx44d T_query_match = cv::Matx44d::eye();  // relative pose, if verified
+    double score = 0.0;  // global-descriptor similarity (cosine, higher = more similar)
+    // false = tentative: found by image retrieval only. Set by a geometric
+    // verification, together with the relative pose and its inliers.
+    bool verified = false;
+    cv::Matx44d T_query_match = cv::Matx44d::eye();
     int num_inliers = 0;
-    double score = 0.0;  // retrieval score (higher = more similar)
 };
 
 // Published by the pose-graph module after each optimization.

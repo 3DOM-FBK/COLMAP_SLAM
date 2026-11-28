@@ -50,6 +50,11 @@ public:
         return value;
     }
 
+    std::size_t size() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return queue_.size();
+    }
+
     // No more values will be pushed. Values already queued can still be popped.
     void close() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -62,7 +67,7 @@ private:
     std::size_t capacity_;
     std::deque<T> queue_;
     bool closed_ = false;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable not_empty_, not_full_;
 };
 

@@ -118,6 +118,43 @@ cv::Vec4d rotationToQuaternion(const cv::Matx44d& T) {
     return {w / n, x / n, y / n, z / n};
 }
 
+std::vector<std::pair<std::string, cv::Matx44d>> readTrajectory(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot read " + path);
+    std::vector<std::pair<std::string, cv::Matx44d>> poses;
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream s(line);
+        std::string name;
+        double tx, ty, tz, w, x, y, z;
+        if (!(s >> name >> tx >> ty >> tz >> w >> x >> y >> z)) {
+            throw std::runtime_error("Bad line in " + path + ": " + line);
+        }
+        const double n = std::sqrt(w * w + x * x + y * y + z * z);
+        w /= n; x /= n; y /= n; z /= n;
+        const cv::Matx44d T(1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), tx,
+                            2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), ty,
+                            2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y), tz,
+                            0, 0, 0, 1);
+        poses.emplace_back(name, T);
+    }
+    return poses;
+}
+
+std::vector<std::string> readNames(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot read " + path);
+    std::vector<std::string> names;
+    std::string line;
+    while (std::getline(file, line)) {
+        std::istringstream s(line);
+        std::string name;
+        if (s >> name && name[0] != '#') names.push_back(name);
+    }
+    return names;
+}
+
 TrajectoryWriter::TrajectoryWriter(const std::string& path) : file_(path) {
     if (!file_) throw std::runtime_error("Cannot write " + path);
     file_ << "# image_name tx ty tz qw qx qy qz\n" << std::fixed << std::setprecision(6);

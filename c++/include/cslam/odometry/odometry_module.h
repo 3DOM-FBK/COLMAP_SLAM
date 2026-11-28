@@ -20,6 +20,10 @@ struct OdometryOptions {
     std::string dataset_dir;
     std::string calibration_file;  // PINHOLE intrinsics per camera
     std::string rig_file;          // pose of cam1 in the cam0 frame (stereo only)
+    // Process only images first_frame..last_frame (inclusive, 0-based indices
+    // in the sorted cam0/ list). last_frame < 0 = up to the last image.
+    int first_frame = 0;
+    int last_frame = -1;
 
     // colmap-odometry settings (same meaning as its command-line options).
     double scale = 1.0;            // image resize factor before ORB
@@ -34,7 +38,9 @@ struct OdometryOptions {
     double kf_min_rotation_deg = 10.0;
     int kf_max_frame_gap = 10;        // frames
 
-    bool gui = false;   // matches + trajectory windows (OpenCV highgui)
+    // Matches window (OpenCV highgui) and keys: q / ESC = stop, space = pause.
+    // The trajectory window is drawn by cslam::Viewer, from on_frame.
+    bool gui = false;
     int delay_ms = 0;   // GUI: wait between frames (0 = no wait)
 };
 
@@ -49,8 +55,11 @@ struct FrameResult {
     int num_inliers = 0;
     bool is_keyframe = false;
     KeyframeId keyframe_id = 0;  // valid if is_keyframe
+    double time_ms = 0.0;        // image loading + ORB + pose estimation
 };
 
+// Called on the thread that runs OdometryModule::run(). For a keyframe,
+// on_keyframe is called before on_frame.
 struct OdometryCallbacks {
     std::function<void(const FrameResult&)> on_frame;  // every image
     std::function<void(KeyframePtr)> on_keyframe;      // selected keyframes
@@ -72,6 +81,8 @@ public:
     void stop();
 
     bool isMono() const;
+    // Size of the keyframe images (first cam0 image, resized by `scale`).
+    cv::Size imageSize() const;
     // Per-stage timing table (colmap-odometry --report).
     void printTimings() const;
 

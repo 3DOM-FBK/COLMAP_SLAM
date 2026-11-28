@@ -32,6 +32,12 @@ private:
     std::ofstream file_;
 };
 
+// Reads a file written by TrajectoryWriter: (image name, T_world_cam) per line.
+std::vector<std::pair<std::string, cv::Matx44d>> readTrajectory(const std::string& path);
+
+// One name per line (e.g. keyframes.txt); empty lines and '#' lines skipped.
+std::vector<std::string> readNames(const std::string& path);
+
 // Rotation part of T as a unit quaternion [qw, qx, qy, qz].
 cv::Vec4d rotationToQuaternion(const cv::Matx44d& T);
 

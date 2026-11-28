@@ -22,11 +22,15 @@ find_package(Threads REQUIRED)
 find_package(Eigen3 REQUIRED NO_MODULE)  # PoseLib needs it but does not find it itself
 find_package(PoseLib REQUIRED)
 
+# ONNX Runtime C++ (installed by the Dockerfile in /usr/local)
+find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime REQUIRED)
+find_library(ONNXRUNTIME_LIBRARY onnxruntime REQUIRED)
+
 # ---------------------------------------------------------------- libraries --
-# Shared types (keyframes, loop candidates), channels and file I/O. Every
-# module depends on this and only on this, so modules can be wired in one
-# process or run as separate executables that exchange files.
-add_library(cslam_core src/core/io.cpp)
+# Shared types (keyframes, loop candidates), channels, file I/O and the
+# trajectory viewer. Every module depends on this and only on this, so modules
+# can be wired in one process or run as separate executables that exchange files.
+add_library(cslam_core src/core/io.cpp src/core/viewer.cpp)
 target_include_directories(cslam_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(cslam_core PUBLIC ${OpenCV_LIBS} Threads::Threads)
 
@@ -38,7 +42,12 @@ target_link_libraries(cslam_odometry_module PUBLIC cslam_core PRIVATE PoseLib::P
 set_property(SOURCE src/odometry/odometry_module.cpp APPEND PROPERTY
              OBJECT_DEPENDS "${COLMAP_ODOMETRY_SOURCE}")
 
-# Module 2 (vloop-detector) and module 3 (pose-graph optimization): to do.
+# Module 2: vloop-detector (NetVLAD global descriptors, tentative loops).
+add_library(cslam_vloop_module src/vloop/netvlad.cpp src/vloop/vloop_detector.cpp)
+target_include_directories(cslam_vloop_module PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+target_link_libraries(cslam_vloop_module PUBLIC cslam_core PRIVATE ${ONNXRUNTIME_LIBRARY})
+
+# Module 3 (pose-graph optimization): to do.
 
 # -------------------------------------------------------------- executables --
 # Upstream colmap-odometry executable, built unchanged from the submodule.
@@ -49,6 +58,10 @@ target_link_libraries(colmap_odometry PRIVATE ${OpenCV_LIBS} Threads::Threads Po
 add_executable(cslam_odometry apps/cslam_odometry.cpp)
 target_link_libraries(cslam_odometry PRIVATE cslam_odometry_module)
 
+# Module 2 standalone: keyframes of an odometry run -> loops.txt.
+add_executable(cslam_vloop apps/cslam_vloop.cpp)
+target_link_libraries(cslam_vloop PRIVATE cslam_vloop_module)
+
 # Full pipeline: all modules in one process, on parallel threads.
 add_executable(colmap_slam apps/colmap_slam.cpp)
-target_link_libraries(colmap_slam PRIVATE cslam_odometry_module)
+target_link_libraries(colmap_slam PRIVATE cslam_odometry_module cslam_vloop_module)

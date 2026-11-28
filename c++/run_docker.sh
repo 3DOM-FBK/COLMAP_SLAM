@@ -18,8 +18,17 @@ xhost +local:docker >/dev/null 2>&1 || true
 TTY_FLAGS=()
 if [ -t 0 ] && [ -t 1 ]; then TTY_FLAGS=(-it); fi
 
+# GPU (for NetVLAD) when the host has an NVIDIA driver. Needs the NVIDIA
+# Container Toolkit. Override with GPU_FLAGS, e.g. GPU_FLAGS="--gpus all" for
+# older Docker versions, or GPU_FLAGS="" to run on the CPU only.
+if [ -z "${GPU_FLAGS+x}" ]; then
+  GPU_FLAGS=""
+  if command -v nvidia-smi >/dev/null 2>&1; then GPU_FLAGS="--device nvidia.com/gpu=all"; fi
+fi
+read -r -a GPU_ARGS <<< "$GPU_FLAGS"
+
 # Run as the host user, so build/ and output files are not owned by root.
-docker run "${TTY_FLAGS[@]}" --rm \
+docker run "${TTY_FLAGS[@]}" "${GPU_ARGS[@]}" --rm \
   --user "$(id -u):$(id -g)" \
   -e HOME=/tmp \
   -e DISPLAY="${DISPLAY:-}" \
