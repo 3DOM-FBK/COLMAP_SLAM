@@ -26,9 +26,10 @@ struct OdometryOptions {
     int last_frame = -1;
 
     // colmap-odometry settings (same meaning as its command-line options).
-    double scale = 1.0;            // image resize factor before ORB
+    double scale = 1.0;            // image resize factor before feature extraction
     std::string pnp = "opencv";    // opencv | poselib
-    int num_features = 2000;       // ORB features per image
+    std::string detector = "orb";  // orb | sift (OpenCV); sift is slower, float descriptors
+    int num_features = 2000;       // features per image
     bool parallel_cameras = true;  // cam0 and cam1 on two threads
     bool opencv_threads = true;    // OpenCV internal multi-threading
 
@@ -70,7 +71,7 @@ struct FrameResult {
     int num_inliers = 0;
     bool is_keyframe = false;
     KeyframeId keyframe_id = 0;  // valid if is_keyframe
-    double time_ms = 0.0;        // image loading + ORB + pose estimation
+    double time_ms = 0.0;        // image loading + features + pose estimation
 };
 
 // Called on the thread that runs OdometryModule::run(). For a keyframe,

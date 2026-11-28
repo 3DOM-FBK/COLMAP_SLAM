@@ -86,13 +86,14 @@ struct OdometryModule::Impl {
         if (!options.opencv_threads) cv::setNumThreads(1);
         calib = co::loadCalibration(options.calibration_file, mono ? "" : options.rig_file,
                                     options.scale);
-        orb0 = cv::ORB::create(options.num_features);
-        orb1 = cv::ORB::create(options.num_features);
+        feature_type = co::parseFeatureType(options.detector);  // throws if not orb / sift
+        detector0 = co::createDetector(feature_type, options.num_features);
+        detector1 = co::createDetector(feature_type, options.num_features);
         stereo_vo.emplace(calib, solver, timings);
         mono_vo.emplace(calib.K0, solver, timings, calib.dist0);
 
-        timings.declare({"frame total", "load + ORB (all cameras)", "image load + resize (per img)",
-                         "ORB extraction (per img)", "temporal matching", "PnP RANSAC (opencv)",
+        timings.declare({"frame total", "load + features (all cameras)", "image load + resize (per img)",
+                         "feature extraction (per img)", "temporal matching", "PnP RANSAC (opencv)",
                          "PnP RANSAC (poselib)", "essential matrix (mono init)",
                          "stereo matching", "two-view matching (mono)",
                          "triangulation + filtering", "visualization"});
@@ -177,7 +178,8 @@ struct OdometryModule::Impl {
     co::PnPSolver solver = co::PnPSolver::OpenCV;
     co::Calibration calib;
     co::Timings timings;
-    cv::Ptr<cv::ORB> orb0, orb1;
+    co::FeatureType feature_type = co::FeatureType::ORB;
+    cv::Ptr<cv::Feature2D> detector0, detector1;  // one per camera (not thread-safe)
     std::optional<co::StereoOdometry> stereo_vo;  // hold references to calib and timings
     std::optional<co::MonoOdometry> mono_vo;
 
@@ -213,7 +215,8 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
     std::cout << "Images: " << m.names.size() << " (" << m.names.front() << " .. "
               << m.names.back() << "), scale: " << o.scale << ", mode: "
               << (m.mono ? "mono (arbitrary scale)" : "stereo") << ", PnP: " << o.pnp
-              << ", ORB features: " << o.num_features << "\n";
+              << ", " << co::featureName(m.feature_type) << " features: " << o.num_features
+              << "\n";
 
     const std::string matches_window = m.mono ? "temporal matches (cam0 n-1 | cam0 n)"
                                               : "stereo matches (cam0 | cam1)";
@@ -230,8 +233,8 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
         co::Frame frame;
         const std::string path_name = m.subdir.empty() ? name : m.subdir + "/" + name;
         // Raw keypoints: colmap-odometry applies the camera model (OPENCV) itself.
-        if (!co::loadFrame(m.dataset, path_name, o.scale, m.mono, o.parallel_cameras, *m.orb0,
-                           *m.orb1, m.timings, frame)) {
+        if (!co::loadFrame(m.dataset, path_name, o.scale, m.mono, o.parallel_cameras,
+                           *m.detector0, *m.detector1, m.timings, frame)) {
             std::cerr << "Skipping " << name << " (image missing or unreadable)\n";
             continue;
         }

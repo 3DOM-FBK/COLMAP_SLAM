@@ -3,6 +3,11 @@
 #
 #   test/run_machine_hall.sh [SEQUENCE] [extra colmap_slam options]
 #   e.g. test/run_machine_hall.sh MH_01_easy
+#        RESULTS_NAME=MH_01_easy_sift test/run_machine_hall.sh MH_01_easy --detector sift
+#
+# RESULTS_NAME (default: SEQUENCE) is the results folder. The report
+# (test/report.tex, which reads results/MH_01_easy) is compiled only for the
+# default name, so variants do not overwrite it.
 #
 # Run from c++/ (or anywhere: paths are resolved from this script). Needs the
 # images colmap-slam-cpp (../Dockerfile, build/ already compiled) and
@@ -25,7 +30,8 @@ CPP_DIR="$(dirname "$TEST_DIR")"
 REPO_DIR="$(dirname "$CPP_DIR")"
 
 MAV0="../assets/machine_hall/${SEQ}/${SEQ}/mav0"  # relative to c++/
-OUT="test/results/${SEQ}"
+RESULTS_NAME="${RESULTS_NAME:-${SEQ}}"
+OUT="test/results/${RESULTS_NAME}"
 [ -d "${CPP_DIR}/${MAV0}" ] || { echo "Dataset not found: ${CPP_DIR}/${MAV0}"; exit 1; }
 rm -rf "${CPP_DIR:?}/${OUT}"
 mkdir -p "${CPP_DIR}/${OUT}"
@@ -58,6 +64,10 @@ python ../../tools/make_tables.py .
 "
 
 echo "== 3/3 report"
+if [ "${RESULTS_NAME}" != "${SEQ}" ]; then
+    echo "results in ${OUT} (report not compiled: it reads results/${SEQ})"
+    exit 0
+fi
 "${EVAL[@]}" bash -c "cd test && pdflatex -interaction=nonstopmode -halt-on-error report.tex > /dev/null \
     && pdflatex -interaction=nonstopmode -halt-on-error report.tex > /dev/null \
     && rm -f report.aux report.log report.out && echo 'test/report.pdf written'"

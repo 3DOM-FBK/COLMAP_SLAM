@@ -37,7 +37,7 @@ struct Keyframe {
 
     // cam0 features from the odometry, reused by the loop detector.
     std::vector<cv::KeyPoint> keypoints;
-    cv::Mat descriptors;  // one row per keypoint (ORB: CV_8U, 32 bytes)
+    cv::Mat descriptors;  // one row per keypoint (ORB: CV_8U, 32 bytes; SIFT: CV_32F, 128 floats)
 
     // Stereo only: the points colmap-odometry triangulated from cam0 and cam1 of
     // this keyframe, in its cam0 frame (metres). points3d[i] is seen at

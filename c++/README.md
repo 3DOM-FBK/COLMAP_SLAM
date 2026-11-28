@@ -45,9 +45,9 @@ None of these is in tag `0.2.0` yet.
 [vloop_detector.h](include/cslam/vloop/vloop_detector.h) receives each keyframe and works in four steps:
 
 1. **Descriptor:** it computes a [NetVLAD](https://github.com/Relja/netvlad) global descriptor: VGG16 + NetVLAD + PCA whitening, 4096 values, with the Pitts30k weights. The descriptor is computed from the grayscale keyframe image in memory, or from the colour image on disk with `--vloop-color`.
-2. **Memory:** it keeps, per keyframe, the global descriptor, the cam0 keypoints and ORB descriptors, and the 3D points from colmap-odometry. The image is not kept. The keyframe itself is released as soon as this is stored. On CARLA with 2000 ORB features this is about 115 KB per keyframe, so 151 MB for 1306 keyframes.
+2. **Memory:** it keeps, per keyframe, the global descriptor, the cam0 keypoints and local descriptors (ORB or SIFT), and the 3D points from colmap-odometry. The image is not kept. The keyframe itself is released as soon as this is stored. On CARLA with 2000 ORB features this is about 115 KB per keyframe, so 151 MB for 1306 keyframes.
 3. **Search:** it compares the new descriptor with every older keyframe except the last 30 (cosine similarity). If the best similarity is at least `--loop-similarity`, it is a *tentative* loop.
-4. **Verification:** the 3D points of the old keyframe are matched to the keypoints of the new one by ORB descriptors with a ratio test. Then cam0 of the new keyframe is resected on them with PoseLib (P3P LO-RANSAC + non-linear refinement, 2 px). With at least `--loop-inliers` inliers (default 20), the loop is *verified*: `LoopCandidate::verified = true`, with the relative pose `T_query_match` (`p_query = T * p_match`, cam0 frames, metres). The detector keeps every verified loop (`verifiedLoops()`) for the pose-graph module.
+4. **Verification:** the 3D points of the old keyframe are matched to the keypoints of the new one by their local descriptors (Hamming for ORB, L2 for SIFT) with a ratio test. Then cam0 of the new keyframe is resected on them with PoseLib (P3P LO-RANSAC + non-linear refinement, 2 px). With at least `--loop-inliers` inliers (default 20), the loop is *verified*: `LoopCandidate::verified = true`, with the relative pose `T_query_match` (`p_query = T * p_match`, cam0 frames, metres). The detector keeps every verified loop (`verifiedLoops()`) for the pose-graph module.
 
 Verification needs the 3D points, so it works with stereo only. Mono keyframes, and the standalone `cslam_vloop`, which has no features, keep their loops tentative.
 
@@ -241,7 +241,7 @@ On the CARLA dataset, frames 100 to 600:
 
 Run any executable with `--help` for all options:
 
-- **Odometry:** `--scale`, `--pnp`, `--features`, `--sequential`, `--single-core` and `--report` are passed to colmap-odometry.
+- **Odometry:** `--scale`, `--pnp`, `--detector`, `--features`, `--sequential`, `--single-core` and `--report` are passed to colmap-odometry. `--detector orb|sift` picks the local features: ORB (default) or OpenCV SIFT. Matching uses Hamming distance for ORB and L2 for SIFT, in the odometry and in loop verification. SIFT is much more accurate on EuRoC but about 2.4 times slower, and its keyframe descriptors take about 10 times more memory (see the EuRoC test below).
 - **Frame interval:** `--first-frame` and `--last-frame` process only that part of the sequence (0-based indices in `cam0/`, inclusive).
 - **Keyframes:** `--kf-translation`, `--kf-rotation` and `--kf-max-gap` set when a new keyframe is created (defaults: 1 m, 10°, 10 frames).
 - **Verification:** `--loop-inliers` (default 20), `--loop-reproj` (RANSAC threshold, default 2 px) and `--no-verify`.
@@ -318,7 +318,7 @@ The dataset folder may hold `cam0/<image>` and `cam1/<image>` (CARLA), or `cam0/
 
 ### Test on EuRoC (`test/`)
 
-`test/run_machine_hall.sh [SEQUENCE] [colmap_slam options]` (default `MH_01_easy`) runs the stereo pipeline on a Machine Hall sequence and evaluates it with [evo](https://github.com/MichaelGrupp/evo):
+`test/run_machine_hall.sh [SEQUENCE] [colmap_slam options]` (default `MH_01_easy`) runs the stereo pipeline on a Machine Hall sequence and evaluates it with [evo](https://github.com/MichaelGrupp/evo). Set `RESULTS_NAME=<name>` to write a variant to `test/results/<name>/` without touching the report, for example `RESULTS_NAME=MH_01_easy_sift test/run_machine_hall.sh MH_01_easy --detector sift`. The script:
 
 1. **SLAM:** runs `colmap_slam` in `colmap-slam-cpp`.
 2. **Conversion:** turns the ground truth and the estimates into TUM format with `test/tools/to_tum.py`. The ground truth is moved from the body/IMU frame to cam0, `T_w_cam0 = T_w_B * T_BS(cam0)`.
@@ -337,6 +337,21 @@ MH_01_easy, stereo, default options (3682 frames, 378 keyframes, 72 verified loo
 Undistorting the keypoints before a pinhole colmap-odometry gave nearly the same result: odometry 2.62 m, pose graph 0.47 m. The odometry drift therefore isn't caused by the lens model. It is mostly rotation drift; see `test/report.pdf`.
 
 Odometry takes 25 ms per frame; the sequence runs at 20 Hz. NetVLAD takes 26 ms per keyframe on the GPU.
+
+**ORB vs SIFT** (`--detector`). MH_01_easy, stereo, scale 1, PoseLib, ATE RMSE:
+
+| detector, features | odometry | pose graph | verified loops | odometry, ms per frame | keyframe data in RAM |
+|---|---|---|---|---|---|
+| ORB, 2000 (default) | 2.74 m | 0.47 m | 72 | 25 | 55 MB |
+| ORB, 5000 | 2.49 m | 0.59 m | 75 | 82 | 120 MB |
+| SIFT, 2000 | 0.22 m | **0.038 m** | 75 | 59 | 522 MB |
+| SIFT, 1000 | **0.18 m** | **0.038 m** | 75 | 61 | 293 MB |
+
+- **Accuracy:** with SIFT, the odometry error is more than 10 times lower, and the pose graph reaches the accuracy of published stereo SLAM on this sequence (a few cm).
+- **Speed:** SIFT is not real time on this CPU. Extraction takes 34–40 ms per image, so 59–61 ms per frame against a 50 ms budget, and keeping fewer features does not make it faster.
+- **Memory:** SIFT descriptors are 128 floats, 16 times larger than ORB's 32 bytes.
+
+Results are in `test/results/MH_01_easy_sift*/`. `test/report.pdf` covers ORB 2000 only.
 
 ### Output
 
