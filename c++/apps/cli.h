@@ -32,6 +32,11 @@ inline const char* kOdometryUsage =
     "  --kf-translation D new keyframe after moving D (default 1.0, 0 = off)\n"
     "  --kf-rotation DEG  new keyframe after rotating DEG degrees (default 10, 0 = off)\n"
     "  --kf-max-gap N     new keyframe at least every N frames (default 10, 0 = off)\n"
+    "  mono only, constant-velocity check (pose rejected -> predicted pose used):\n"
+    "  --no-motion-check  off\n"
+    "  --cv-max-rot DEG   max rotation difference from the prediction (default 10)\n"
+    "  --cv-max-trans F   max position difference, fraction of the predicted step\n"
+    "                     (default 0.7)\n"
     "  --report           print a timing table at the end\n";
 
 inline const char* kVLoopUsage =
@@ -98,6 +103,9 @@ inline OptionParser odometryOptions(int argc, char** argv, OdometryOptions& o, b
         else if (arg == "--kf-translation" && v) o.kf_min_translation = std::stod(argv[++i]);
         else if (arg == "--kf-rotation" && v) o.kf_min_rotation_deg = std::stod(argv[++i]);
         else if (arg == "--kf-max-gap" && v) o.kf_max_frame_gap = std::stoi(argv[++i]);
+        else if (arg == "--no-motion-check") o.motion_check = false;
+        else if (arg == "--cv-max-rot" && v) o.cv_max_rotation_deg = std::stod(argv[++i]);
+        else if (arg == "--cv-max-trans" && v) o.cv_max_translation = std::stod(argv[++i]);
         else return false;
         return true;
     };

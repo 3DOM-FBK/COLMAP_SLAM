@@ -38,6 +38,18 @@ struct OdometryOptions {
     double kf_min_rotation_deg = 10.0;
     int kf_max_frame_gap = 10;        // frames
 
+    // Mono only: constant-velocity check. The pose predicted from the last two
+    // poses (same relative motion, rotation and translation) is compared with
+    // the colmap-odometry pose; if they differ by more than these, the
+    // colmap-odometry pose is rejected and the predicted one is used (also
+    // when tracking is lost).
+    bool motion_check = true;
+    // Above the real accelerations: in CARLA the yaw rate changes by up to 7
+    // deg per frame when a turn starts; a tighter limit rejects real turns, and
+    // the rejections then cascade (the prediction goes straight, the car turns).
+    double cv_max_rotation_deg = 10.0;  // rotation difference
+    double cv_max_translation = 0.7;    // position difference / predicted step length
+
     // Matches window (OpenCV highgui) and keys: q / ESC = stop, space = pause.
     // The trajectory window is drawn by cslam::Viewer, from on_frame.
     bool gui = false;
@@ -49,7 +61,10 @@ struct FrameResult {
     std::size_t frame_index = 0;
     std::string name;
     cv::Matx44d T_world_cam = cv::Matx44d::eye();
-    bool pose_updated = false;  // false = first frame, or tracking failed and the pose was kept
+    // false = first frame, tracking failed and the pose was kept, or (mono) the
+    // pose comes from the constant-velocity model
+    bool pose_updated = false;
+    bool constant_velocity = false;  // mono: pose predicted, colmap-odometry pose rejected or lost
     std::string status;
     std::size_t num_points = 0;  // triangulated 3D points
     int num_inliers = 0;

@@ -17,6 +17,7 @@ const cv::Scalar kLoop(0, 0, 255);
 const cv::Scalar kVerifiedLoop(0, 230, 255);
 const cv::Scalar kOptimized(255, 150, 40);
 const cv::Scalar kGnss(255, 0, 255);
+const cv::Scalar kConstantVelocity(255, 255, 0);  // cyan
 const cv::Scalar kCurrent(255, 255, 255);
 const cv::Scalar kText(230, 230, 230);
 }  // namespace
@@ -26,10 +27,13 @@ Viewer::Viewer(std::string window, int size) : window_(std::move(window)), size_
 void Viewer::addFrame(const FrameResult& r) {
     std::lock_guard<std::mutex> lock(mutex_);
     frame_ms_ = (frame_ms_ == 0.0) ? r.time_ms : 0.9 * frame_ms_ + 0.1 * r.time_ms;
-    // First frame (origin) and every frame whose pose was estimated.
-    if (!r.pose_updated && !frames_.empty()) return;
+    // First frame (origin), every frame whose pose was estimated, and (mono)
+    // every pose predicted by the constant-velocity model.
+    if (!r.pose_updated && !r.constant_velocity && !frames_.empty()) return;
     const cv::Point2d xz(r.T_world_cam(0, 3), r.T_world_cam(2, 3));
     frames_.push_back(xz);
+    constant_velocity_.push_back(r.constant_velocity);
+    num_constant_velocity_ += r.constant_velocity;
     if (r.is_keyframe) keyframes_[r.keyframe_id] = xz;
 }
 
@@ -79,11 +83,19 @@ cv::Mat Viewer::render() const {
                          cvRound(size_ / 2 - (p.y - center.y) * scale));
     };
 
+    // Segments into a constant-velocity pose, and the pose itself, in cyan.
     for (size_t i = 1; i < frames_.size(); ++i) {
-        cv::line(canvas, px(frames_[i - 1]), px(frames_[i]), kPath, 1, cv::LINE_AA);
+        const bool cv_pose = constant_velocity_[i];
+        cv::line(canvas, px(frames_[i - 1]), px(frames_[i]), cv_pose ? kConstantVelocity : kPath,
+                 cv_pose ? 2 : 1, cv::LINE_AA);
     }
-    for (const auto& p : frames_) cv::circle(canvas, px(p), 1, kFrame, -1, cv::LINE_AA);
+    for (size_t i = 0; i < frames_.size(); ++i) {
+        if (!constant_velocity_[i]) cv::circle(canvas, px(frames_[i]), 1, kFrame, -1, cv::LINE_AA);
+    }
     for (const auto& [id, p] : keyframes_) cv::circle(canvas, px(p), 4, kKeyframe, 1, cv::LINE_AA);
+    for (size_t i = 0; i < frames_.size(); ++i) {  // on top of the keyframes
+        if (constant_velocity_[i]) cv::circle(canvas, px(frames_[i]), 3, kConstantVelocity, -1, cv::LINE_AA);
+    }
     // Tentative loops first, so verified ones are drawn on top.
     size_t num_verified = 0;
     for (const bool verified : {false, true}) {
@@ -114,6 +126,11 @@ cv::Mat Viewer::render() const {
          kText);
     for (const auto& [key, s] : status_) text(key + ": " + s, kText);
     if (!gnss_.empty()) text(cv::format("magenta crosses: %zu GNSS positions", gnss_.size()), kGnss);
+    if (num_constant_velocity_ > 0) {
+        text(cv::format("cyan: %zu poses from the constant-velocity model (odometry rejected)",
+                        num_constant_velocity_),
+             kConstantVelocity);
+    }
 
     // Legend
     const int ly = size_ + legend_h / 2;

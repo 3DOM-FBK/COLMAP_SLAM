@@ -33,7 +33,7 @@ colmap-odometry's C++ version is a single file, `src/orb_matching.cpp`, with its
 
 This works with tag `0.2.0`, but it depends on colmap-odometry's internal function names. If colmap-odometry moves its odometry into a library with a header, the module should use that instead.
 
-For stereo keyframes, the module also passes on the 3D points that colmap-odometry triangulated from cam0 and cam1, in the cam0 frame, with the cam0 keypoint of each. They are not recomputed. This needs a small addition to colmap-odometry: `StepResult::points3d` in `orb_matching.cpp`, 5 lines, backwards compatible. It isn't in tag `0.2.0` yet.
+For stereo keyframes, the module also passes on the 3D points that colmap-odometry triangulated from cam0 and cam1, in the cam0 frame, with the cam0 keypoint of each. They are not recomputed. This needs a small addition to colmap-odometry: `StepResult::points3d` in `orb_matching.cpp`, 5 lines, backwards compatible. The mono constant-velocity check needs a second one, `MonoOdometry::setLastPose` (11 lines). Neither is in tag `0.2.0` yet.
 
 ### vloop-detector
 
@@ -124,6 +124,29 @@ CARLA frames 100–600, mono, GNSS (0.5 m noise) on the 115 keyframes, compared 
 | scale-aware pose graph + GNSS, ENU, not aligned | 7.5 m | **0.66 m** | 38.1 m |
 
 The large errors are in frames 400–450, where the mono odometry lost tracking and re-initialized. It created almost no keyframes there, so almost no GNSS reached the graph. Mono needs dense GNSS: with GNSS every 20 frames, only 5 keyframes have a position, and the result is unusable. In mono the keyframes come mostly from `--kf-max-gap`, because the 1 m translation threshold is in the odometry's shrinking units.
+
+### Mono: constant-velocity check
+
+In mono the odometry module also checks every pose against a constant-velocity model (both rotation and translation):
+
+- **Prediction:** from the last two output poses, `predicted = T(n-1) · (T(n-2)⁻¹ · T(n-1))`, the same relative motion again.
+- **Rejection:** the colmap-odometry pose is rejected if it differs from the prediction by more than `--cv-max-rot` (default 10°) in rotation, or by more than `--cv-max-trans` (default 0.7) times the predicted step length in position. The position limit is relative because mono units are arbitrary. A lost frame (pose only kept) is also replaced.
+- **Replacement:** the predicted pose is used, in the output and inside colmap-odometry (`MonoOdometry::setLastPose`), so the next frame triangulates and resects from it. Its status reads `constant velocity (...)`. It is marked `pose_updated = false`, so it gets a weak edge in the pose graph and never becomes a keyframe.
+- `--no-motion-check` turns the check off. Stereo is unchanged.
+
+The limits must stay above the real accelerations. In CARLA the yaw rate changes by up to 7° per frame when a turn starts. With a 5° or 6° limit, real turns are rejected. The prediction then goes straight while the car turns, and the rejections cascade: 239–294 of 501 poses replaced.
+
+CARLA, mono, GNSS on the keyframes, ENU compared with the ground truth, no alignment:
+
+| | frames 100–600: RMSE / median / max | frames 100–1500: RMSE / median / max | poses replaced (100–600 / 100–1500) |
+|---|---|---|---|
+| no check | 7.53 / 0.66 / 38.1 m | 4.86 / 0.69 / 38.9 m | – |
+| check, 10°, 1.0 step | 1.44 / 0.57 / 11.0 m | 1.24 / 0.66 / 10.8 m | 1 / 1 |
+| check, 10°, 0.7 step (default) | **1.03 / 0.55 / 5.6 m** | **1.18 / 0.65 / 12.9 m** | 10 / 11 |
+
+Mono is chaotic: on 100–600, a single replaced pose (frame 462) is enough to change everything after it. Results are sensitive to the position limit. With 0.5 steps, the run on 100–600 goes wrong after frame 517. By then the scale has collapsed to steps of about 1e-6 units, the odometry jumps by hundreds to thousands of steps, and the pose graph diverges. The check doesn't fix the scale collapse itself.
+
+The standalone `cslam_pgo` only sees `trajectory.txt`. It recognizes lost frames (pose equal to the previous one) but not constant-velocity poses, so it gives them normal odometry edges.
 
 ## Layout
 
@@ -218,6 +241,7 @@ Run any executable with `--help` for all options:
 - **Verification:** `--loop-inliers` (default 20), `--loop-reproj` (RANSAC threshold, default 2 px) and `--no-verify`.
 - **Pose graph:** `--odom-sigma-rot`, `--odom-sigma-trans`, `--loop-sigma-rot`, `--loop-sigma-trans` and `--loop-cauchy` (0 turns the robust kernel off).
 - **GNSS:** `--gnss FILE`, `--gnss-sigma` (default 0.5 m) and `--gnss-huber` (default 3).
+- **Mono constant-velocity check:** `--cv-max-rot` (default 10°), `--cv-max-trans` (default 0.7 of the predicted step), `--no-motion-check`.
 - **Mono pose graph:** `--odom-rel-trans` (default 0.05) and `--odom-sigma-scale` (default 0.05). `cslam_pgo` also needs `--mono` for a mono run.
 
 To run the pose graph alone on the output of `colmap_slam`, with or without GNSS:
@@ -250,6 +274,7 @@ With `--gui`, the **trajectory** window shows a top view (x, z):
 | Mark | Meaning |
 |---|---|
 | small green dot | frame |
+| cyan dot and segment | mono: pose from the constant-velocity model (colmap-odometry pose rejected, or tracking lost) |
 | orange circle | keyframe |
 | thin red line | tentative loop, between its two keyframes |
 | thick yellow line | verified loop (resection with enough inliers) |

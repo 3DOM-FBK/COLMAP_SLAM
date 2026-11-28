@@ -101,6 +101,39 @@ struct OdometryModule::Impl {
                (options.kf_max_frame_gap > 0 && frames_since_kf >= options.kf_max_frame_gap);
     }
 
+    // Mono: constant-velocity check of the pose of r (needs the two previous
+    // poses). Replaces a rejected or lost pose by the prediction, also inside
+    // colmap-odometry. Updates the pose history.
+    void applyMotionModel(FrameResult& r) {
+        if (mono && options.motion_check && pose_n1 && pose_n2) {
+            const cv::Matx44d velocity = pose_n2->inv() * *pose_n1;  // motion n-2 -> n-1
+            const cv::Matx44d predicted = *pose_n1 * velocity;
+            const double step = std::hypot(velocity(0, 3), velocity(1, 3), velocity(2, 3));
+            const cv::Matx44d diff = predicted.inv() * r.T_world_cam;
+            const double rotation = rotationAngleDeg(diff);
+            const double translation = std::hypot(diff(0, 3), diff(1, 3), diff(2, 3)) /
+                                       std::max(step, 1e-12);
+            std::string reason;
+            if (!r.pose_updated) {
+                reason = "lost";
+            } else if (rotation > options.cv_max_rotation_deg) {
+                reason = cv::format("rotation off by %.1f deg", rotation);
+            } else if (translation > options.cv_max_translation) {
+                reason = cv::format("position off by %.2f steps", translation);
+            }
+            if (!reason.empty()) {
+                r.T_world_cam = predicted;
+                r.pose_updated = false;  // a guess: weak edge in the pose graph, never a keyframe
+                r.constant_velocity = true;
+                r.status = "constant velocity (" + reason + ")";
+                mono_vo->setLastPose(predicted);
+                ++num_constant_velocity;
+            }
+        }
+        pose_n2 = pose_n1;
+        pose_n1 = r.T_world_cam;
+    }
+
     KeyframePtr makeKeyframe(const co::Frame& f, const co::StepResult& step,
                              const FrameResult& r) const {
         auto kf = std::make_shared<Keyframe>();
@@ -141,6 +174,8 @@ struct OdometryModule::Impl {
     std::optional<cv::Matx44d> last_kf_pose;
     int frames_since_kf = 0;
     KeyframeId next_kf_id = 0;
+    std::optional<cv::Matx44d> pose_n1, pose_n2;  // mono: output poses of frames n-1, n-2
+    std::size_t num_constant_velocity = 0;
 };
 
 OdometryModule::OdometryModule(const OdometryOptions& options)
@@ -199,6 +234,7 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
         r.status = step.status;
         r.num_points = step.num_points;
         r.num_inliers = step.num_inliers;
+        m.applyMotionModel(r);
 
         ++m.frames_since_kf;
         if (m.isKeyframe(r)) {
@@ -232,6 +268,10 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
                                : (o.delay_ms > 0 ? cv::waitKey(o.delay_ms) : cv::pollKey());
         if (key == ' ') paused = !paused;
         if (key == 'q' || key == 27) stop();
+    }
+    if (m.mono && o.motion_check) {
+        std::cout << "Constant-velocity model: " << m.num_constant_velocity << " of " << processed
+                  << " poses replaced\n";
     }
     return processed;
 }
