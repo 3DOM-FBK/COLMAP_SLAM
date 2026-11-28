@@ -33,7 +33,12 @@ colmap-odometry's C++ version is a single file, `src/orb_matching.cpp`, with its
 
 This works with tag `0.2.0`, but it depends on colmap-odometry's internal function names. If colmap-odometry moves its odometry into a library with a header, the module should use that instead.
 
-For stereo keyframes, the module also passes on the 3D points that colmap-odometry triangulated from cam0 and cam1, in the cam0 frame, with the cam0 keypoint of each. They are not recomputed. This needs a small addition to colmap-odometry: `StepResult::points3d` in `orb_matching.cpp`, 5 lines, backwards compatible. The mono constant-velocity check needs a second one, `MonoOdometry::setLastPose` (11 lines). Neither is in tag `0.2.0` yet.
+For stereo keyframes, the module also passes on the 3D points that colmap-odometry triangulated from cam0 and cam1, in the cam0 frame, with the cam0 keypoint of each. They are not recomputed. This needs a small addition to colmap-odometry: `StepResult::points3d` in `orb_matching.cpp`, 5 lines, backwards compatible. There are two more changes:
+
+- **Mono constant-velocity check:** it needs `MonoOdometry::setLastPose` (11 lines).
+- **OPENCV camera model:** it changes `readIntrinsics`, triangulation, PnP and the essential matrix. PINHOLE files behave as before.
+
+None of these is in tag `0.2.0` yet.
 
 ### vloop-detector
 
@@ -287,11 +292,18 @@ The header shows the counts, the odometry time per frame, and the vloop-detector
 
 ### Calibration files
 
-The calibration file gives `PINHOLE` intrinsics `[fx, fy, cx, cy]` per camera. The rig file gives the pose of `cam1` in the `cam0` frame, `p_cam0 = R * p_cam1 + t`, with the quaternion as `[x, y, z, w]`.
+The calibration file gives each camera in a COLMAP camera model: `PINHOLE` with `params: [fx, fy, cx, cy]`, or `OPENCV` with `params: [fx, fy, cx, cy, k1, k2, p1, p2]` (radial-tangential distortion). The rig file gives the pose of `cam1` in the `cam0` frame, `p_cam0 = R * p_cam1 + t`, with the quaternion as `[x, y, z, w]`.
 
 This is the inverse of the rig files in the top-level `calibration/` folder (used by the Python version), so the files in `c++/calibration/` have the sign of the translation flipped.
 
-The calibration file can also give the lens distortion of each camera as `distortion: [k1, k2, p1, p2]`, optionally followed by `k3` or the full 8-coefficient model, in OpenCV order. colmap-odometry only knows `PINHOLE` and ignores this entry. cslam reads it and undistorts the ORB keypoint coordinates (`cv::undistortPoints`, same K) before each odometry step. The images are not resampled.
+colmap-odometry (in the submodule, extended for this) uses the `OPENCV` model in its geometry:
+
+- **Keypoints:** they stay at their raw, distorted positions, and the images are not resampled.
+- **Triangulation:** each observation is mapped through the model to normalized coordinates and triangulated there. The reprojection check projects back with the distortion and compares, in pixels, with the raw keypoint.
+- **PnP:** PoseLib gets `Camera("OPENCV", ...)`; the OpenCV solver gets the distortion coefficients.
+- **Mono essential matrix:** computed on normalized coordinates.
+
+The vloop-detector's loop verification uses the same PoseLib camera (`Keyframe::dist`).
 
 `calibration_euroc.yaml` and `camera_rig_euroc.yaml` are for the EuRoC MAV dataset (Machine Hall, Vicon Room). They come from `mav0/cam0/sensor.yaml` and `mav0/cam1/sensor.yaml`: the intrinsics, the radial-tangential distortion, and `T_cam0_cam1 = inv(T_BS cam0) * T_BS cam1`, a 0.110 m baseline.
 
@@ -319,10 +331,12 @@ MH_01_easy, stereo, default options (3682 frames, 378 keyframes, 72 verified loo
 
 | | ATE RMSE | median | max |
 |---|---|---|---|
-| odometry | 2.62 m | 1.96 m | 7.30 m |
-| pose graph (odometry + loops) | **0.47 m** | 0.22 m | 1.30 m |
+| odometry | 2.74 m | 2.07 m | 7.61 m |
+| pose graph (odometry + loops) | **0.47 m** | 0.23 m | 1.30 m |
 
-Odometry takes 24 ms per frame; the sequence runs at 20 Hz. NetVLAD takes 26 ms per keyframe on the GPU.
+Undistorting the keypoints before a pinhole colmap-odometry gave nearly the same result: odometry 2.62 m, pose graph 0.47 m. The odometry drift therefore isn't caused by the lens model. It is mostly rotation drift; see `test/report.pdf`.
+
+Odometry takes 25 ms per frame; the sequence runs at 20 Hz. NetVLAD takes 26 ms per keyframe on the GPU.
 
 ### Output
 

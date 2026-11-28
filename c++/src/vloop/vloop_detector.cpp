@@ -24,6 +24,7 @@ struct KeyframeEntry {
     std::vector<cv::Point3d> points3d;   // cam0 frame of this keyframe
     cv::Mat point_descriptors;           // descriptor of each 3D point's keypoint
     cv::Matx33d K;
+    std::vector<double> dist;  // OPENCV k1 k2 p1 p2, empty = PINHOLE
     cv::Size image_size;
     std::size_t frame_index = 0;
 
@@ -40,6 +41,7 @@ KeyframeEntry makeEntry(const Keyframe& kf) {
     for (const auto& k : kf.keypoints) e.keypoints.push_back(k.pt);
     e.descriptors = kf.descriptors.clone();  // own copy: the keyframe is released
     e.K = kf.K;
+    e.dist = kf.dist;
     e.image_size = kf.image_size;
     e.frame_index = kf.frame_index;
     for (size_t i = 0; i < kf.points3d.size() && i < kf.point_keypoints.size(); ++i) {
@@ -75,8 +77,12 @@ void verifyLoop(const KeyframeEntry& query, const KeyframeEntry& match, const VL
     loop.num_matches = static_cast<int>(points3D.size());
     if (loop.num_matches < o.min_inliers) return;
 
+    // Keypoints are raw pixels: same camera model as colmap-odometry (OPENCV
+    // with distortion, or PINHOLE).
     const cv::Matx33d& K = query.K;
-    const poselib::Camera camera("PINHOLE", {K(0, 0), K(1, 1), K(0, 2), K(1, 2)},
+    std::vector<double> params{K(0, 0), K(1, 1), K(0, 2), K(1, 2)};
+    params.insert(params.end(), query.dist.begin(), query.dist.end());
+    const poselib::Camera camera(query.dist.empty() ? "PINHOLE" : "OPENCV", params,
                                  query.image_size.width, query.image_size.height);
     poselib::RansacOptions ransac;
     ransac.max_reproj_error = o.max_reproj_error;

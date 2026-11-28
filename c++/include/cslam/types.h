@@ -31,6 +31,8 @@ struct Keyframe {
 
     cv::Matx44d T_world_cam = cv::Matx44d::eye();  // odometry pose of cam0
     cv::Matx33d K = cv::Matx33d::eye();            // cam0 intrinsics (scaled)
+    std::vector<double> dist;                      // cam0 OPENCV distortion k1 k2 p1 p2 (empty = PINHOLE);
+                                                   // keypoints are raw (distorted) pixels
     cv::Size image_size;                           // scaled image size
 
     // cam0 features from the odometry, reused by the loop detector.

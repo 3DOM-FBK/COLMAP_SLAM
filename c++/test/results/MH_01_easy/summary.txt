@@ -1,0 +1,12 @@
+ate_odometry: poses 3638, rmse 2.7436, mean 2.2728, median 2.0744, std 1.5368, min 0.4140, max 7.6113
+ate_optimized: poses 3638, rmse 0.4737, mean 0.3727, median 0.2303, std 0.2923, min 0.0781, max 1.3021
+Images: 3682
+Keyframes: 378
+Loop candidates, verified: 72
+Loop candidates, not verified: 3
+Loop edges in the pose graph: 72
+NetVLAD device: cuda
+Odometry per frame, ms (mean): 25.11
+NetVLAD + search per keyframe, ms: 25.6
+Loop-check delay, ms (mean / max): 25.7 / 51.2
+Pose-graph update, ms (mean / max): 0.6 / 52.5
