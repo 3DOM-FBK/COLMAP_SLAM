@@ -189,6 +189,14 @@ std::vector<std::string> readNames(const std::string& path) {
     return names;
 }
 
+std::string imageSubdir(const std::string& dataset, const std::string& cam) {
+    return fs::is_directory(fs::path(dataset) / cam / "data") ? "data" : "";
+}
+
+std::string imageDir(const std::string& dataset, const std::string& cam) {
+    return (fs::path(dataset) / cam / imageSubdir(dataset, cam)).string();
+}
+
 TrajectoryWriter::TrajectoryWriter(const std::string& path) : file_(path) {
     if (!file_) throw std::runtime_error("Cannot write " + path);
     // 9 decimals: mono steps can be tiny (arbitrary units, scale drift).

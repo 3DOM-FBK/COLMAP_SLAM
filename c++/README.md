@@ -172,7 +172,8 @@ c++/
 ├── models/                      NetVLAD export (export_netvlad.py, Dockerfile.export)
 ├── tools/make_fake_gnss.py      fake GNSS file from the CARLA ground truth
 ├── deps/                        optional local copy of the ONNX Runtime package
-└── calibration/                 CARLA, in the C++ colmap-odometry format
+├── test/                        EuRoC test: run_machine_hall.sh, evo, LaTeX report
+└── calibration/                 CARLA and EuRoC, in the C++ colmap-odometry format
 ```
 
 ## Build
@@ -289,6 +290,39 @@ The header shows the counts, the odometry time per frame, and the vloop-detector
 The calibration file gives `PINHOLE` intrinsics `[fx, fy, cx, cy]` per camera. The rig file gives the pose of `cam1` in the `cam0` frame, `p_cam0 = R * p_cam1 + t`, with the quaternion as `[x, y, z, w]`.
 
 This is the inverse of the rig files in the top-level `calibration/` folder (used by the Python version), so the files in `c++/calibration/` have the sign of the translation flipped.
+
+The calibration file can also give the lens distortion of each camera as `distortion: [k1, k2, p1, p2]`, optionally followed by `k3` or the full 8-coefficient model, in OpenCV order. colmap-odometry only knows `PINHOLE` and ignores this entry. cslam reads it and undistorts the ORB keypoint coordinates (`cv::undistortPoints`, same K) before each odometry step. The images are not resampled.
+
+`calibration_euroc.yaml` and `camera_rig_euroc.yaml` are for the EuRoC MAV dataset (Machine Hall, Vicon Room). They come from `mav0/cam0/sensor.yaml` and `mav0/cam1/sensor.yaml`: the intrinsics, the radial-tangential distortion, and `T_cam0_cam1 = inv(T_BS cam0) * T_BS cam1`, a 0.110 m baseline.
+
+### Dataset layouts
+
+The dataset folder may hold `cam0/<image>` and `cam1/<image>` (CARLA), or `cam0/data/<image>` and `cam1/data/<image>` (EuRoC/ASL: pass the `mav0/` folder). Image names must match between cam0 and cam1. For EuRoC they are nanosecond timestamps, and they are written that way to `trajectory.txt`.
+
+```bash
+./build/colmap_slam ../assets/machine_hall/MH_01_easy/MH_01_easy/mav0 \
+    calibration/calibration_euroc.yaml calibration/camera_rig_euroc.yaml --pnp poselib -o output
+```
+
+### Test on EuRoC (`test/`)
+
+`test/run_machine_hall.sh [SEQUENCE] [colmap_slam options]` (default `MH_01_easy`) runs the stereo pipeline on a Machine Hall sequence and evaluates it with [evo](https://github.com/MichaelGrupp/evo):
+
+1. **SLAM:** runs `colmap_slam` in `colmap-slam-cpp`.
+2. **Conversion:** turns the ground truth and the estimates into TUM format with `test/tools/to_tum.py`. The ground truth is moved from the body/IMU frame to cam0, `T_w_cam0 = T_w_B * T_BS(cam0)`.
+3. **ATE:** runs `evo_ape --align` (SE(3), no scale) on the odometry (`trajectory.txt`) and on the pose graph (`trajectory_optimized.txt`).
+4. **Report:** builds the LaTeX tables from evo's result files and compiles `test/report.pdf` from `test/report.tex`.
+
+Steps 2 to 4 run in the `colmap-slam-eval` image (`test/Dockerfile.eval`: evo 1.28.0 and a minimal TeX Live, 835 MB), built on first use. Results go to `test/results/<SEQUENCE>/`.
+
+MH_01_easy, stereo, default options (3682 frames, 378 keyframes, 72 verified loops):
+
+| | ATE RMSE | median | max |
+|---|---|---|---|
+| odometry | 2.62 m | 1.96 m | 7.30 m |
+| pose graph (odometry + loops) | **0.47 m** | 0.22 m | 1.30 m |
+
+Odometry takes 24 ms per frame; the sequence runs at 20 Hz. NetVLAD takes 26 ms per keyframe on the GPU.
 
 ### Output
 

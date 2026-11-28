@@ -1,4 +1,5 @@
 #include "cslam/odometry/odometry_module.h"
+#include "cslam/io.h"
 
 #include <atomic>
 #include <cmath>
@@ -57,8 +58,13 @@ struct OdometryModule::Impl {
         }
 
         dataset = options.dataset_dir;
-        names = co::listImages(dataset / "cam0");
-        if (names.empty()) throw std::runtime_error("No images found in " + (dataset / "cam0").string());
+        // dataset/cam0/<image> or dataset/cam0/data/<image> (EuRoC). colmap-odometry
+        // loads dataset/cam0/<name>, so it gets "data/<image>" in the second case.
+        subdir = imageSubdir(options.dataset_dir, "cam0");
+        names = co::listImages(imageDir(options.dataset_dir, "cam0"));
+        if (names.empty()) {
+            throw std::runtime_error("No images found in " + imageDir(options.dataset_dir, "cam0"));
+        }
         const int count = static_cast<int>(names.size());
         const int last = options.last_frame < 0 ? count - 1 : std::min(options.last_frame, count - 1);
         if (options.first_frame < 0 || options.first_frame > last) {
@@ -68,15 +74,31 @@ struct OdometryModule::Impl {
         }
         first_index = static_cast<std::size_t>(options.first_frame);
         names = std::vector<std::string>(names.begin() + first_index, names.begin() + last + 1);
-        mono = co::listImages(dataset / "cam1").empty();
+        mono = co::listImages(imageDir(options.dataset_dir, "cam1")).empty();
         if (!mono && options.rig_file.empty()) {
             throw std::runtime_error("cam1/ found (stereo): a camera rig file is required");
+        }
+        if (!mono && imageSubdir(options.dataset_dir, "cam1") != subdir) {
+            throw std::runtime_error("cam0 and cam1 have different folder layouts");
         }
 
         solver = options.pnp == "poselib" ? co::PnPSolver::PoseLib : co::PnPSolver::OpenCV;
         if (!options.opencv_threads) cv::setNumThreads(1);
         calib = co::loadCalibration(options.calibration_file, mono ? "" : options.rig_file,
                                     options.scale);
+        // Optional lens distortion (cslam extension of the calibration file).
+        cv::FileStorage file = co::openYaml(options.calibration_file);
+        file["cam0"]["distortion"] >> dist0;
+        if (!mono) file["cam1"]["distortion"] >> dist1;
+        for (const auto* d : {&dist0, &dist1}) {
+            if (!d->empty() && d->size() != 4 && d->size() != 5 && d->size() != 8) {
+                throw std::runtime_error("distortion needs 4, 5 or 8 coefficients (OpenCV order)");
+            }
+        }
+        if (!dist0.empty() || !dist1.empty()) {
+            std::cout << "Lens distortion: keypoints undistorted (cam0 " << dist0.size()
+                      << " coefficients, cam1 " << dist1.size() << ")\n";
+        }
         orb0 = cv::ORB::create(options.num_features);
         orb1 = cv::ORB::create(options.num_features);
         stereo_vo.emplace(calib, solver, timings);
@@ -99,6 +121,19 @@ struct OdometryModule::Impl {
                (options.kf_min_rotation_deg > 0 &&
                 rotationAngleDeg(T_kf_curr) >= options.kf_min_rotation_deg) ||
                (options.kf_max_frame_gap > 0 && frames_since_kf >= options.kf_max_frame_gap);
+    }
+
+    // Moves keypoints to where an ideal pinhole camera with the same K would
+    // see them. colmap-odometry only knows PINHOLE, and K is already scaled
+    // to the resized image, so this works at any --scale.
+    static void undistortKeypoints(std::vector<cv::KeyPoint>& kp, const cv::Matx33d& K,
+                                   const std::vector<double>& dist) {
+        if (dist.empty() || kp.empty()) return;
+        std::vector<cv::Point2f> pts;
+        pts.reserve(kp.size());
+        for (const auto& k : kp) pts.push_back(k.pt);
+        cv::undistortPoints(pts, pts, K, dist, cv::noArray(), K);
+        for (size_t i = 0; i < kp.size(); ++i) kp[i].pt = pts[i];
     }
 
     // Mono: constant-velocity check of the pose of r (needs the two previous
@@ -140,7 +175,7 @@ struct OdometryModule::Impl {
         kf->id = next_kf_id;
         kf->frame_index = r.frame_index;
         kf->name = r.name;
-        kf->image_path = (dataset / "cam0" / r.name).string();
+        kf->image_path = (dataset / "cam0" / subdir / r.name).string();
         kf->image_scale = options.scale;
         kf->T_world_cam = r.T_world_cam;
         kf->K = calib.K0;
@@ -161,6 +196,8 @@ struct OdometryModule::Impl {
     OdometryOptions options;
     std::filesystem::path dataset;
     std::vector<std::string> names;  // images to process (the selected interval)
+    std::string subdir;              // "" or "data" (EuRoC): dataset/cam0/subdir/name
+    std::vector<double> dist0, dist1;  // lens distortion, OpenCV order (empty = none)
     std::size_t first_index = 0;     // index of names[0] in the whole sequence
     bool mono = false;
     co::PnPSolver solver = co::PnPSolver::OpenCV;
@@ -188,7 +225,7 @@ void OdometryModule::stop() { impl_->stop_requested = true; }
 bool OdometryModule::isMono() const { return impl_->mono; }
 
 cv::Size OdometryModule::imageSize() const {
-    const cv::Mat first = cv::imread((impl_->dataset / "cam0" / impl_->names.front()).string(),
+    const cv::Mat first = cv::imread((impl_->dataset / "cam0" / impl_->subdir / impl_->names.front()).string(),
                                      cv::IMREAD_GRAYSCALE);
     if (first.empty()) return {};
     return {cvRound(first.cols * impl_->options.scale), cvRound(first.rows * impl_->options.scale)};
@@ -217,11 +254,15 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
         const int64 start_ticks = cv::getTickCount();
 
         co::Frame frame;
-        if (!co::loadFrame(m.dataset, name, o.scale, m.mono, o.parallel_cameras, *m.orb0, *m.orb1,
-                           m.timings, frame)) {
+        const std::string path_name = m.subdir.empty() ? name : m.subdir + "/" + name;
+        if (!co::loadFrame(m.dataset, path_name, o.scale, m.mono, o.parallel_cameras, *m.orb0,
+                           *m.orb1, m.timings, frame)) {
             std::cerr << "Skipping " << name << " (image missing or unreadable)\n";
             continue;
         }
+        frame.name = name;
+        Impl::undistortKeypoints(frame.kp0, m.calib.K0, m.dist0);
+        if (!m.mono) Impl::undistortKeypoints(frame.kp1, m.calib.K1, m.dist1);
         const co::StepResult step = m.mono ? m.mono_vo->process(frame) : m.stereo_vo->process(frame);
         ++processed;
 

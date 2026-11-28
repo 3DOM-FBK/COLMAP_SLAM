@@ -61,7 +61,8 @@ int main(int argc, char** argv) {
         cslam::VLoopDetector detector(vloop_options);
         cv::Size keyframe_size;  // image size * odometry scale
         if (!names.empty()) {
-            const cv::Mat first = cv::imread((dataset / "cam0" / names[0]).string(), cv::IMREAD_GRAYSCALE);
+            const cv::Mat first = cv::imread((fs::path(cslam::imageDir(dataset.string(), "cam0")) / names[0]).string(),
+                                             cv::IMREAD_GRAYSCALE);
             if (first.empty()) throw std::runtime_error("Cannot read " + names[0]);
             keyframe_size = {cvRound(first.cols * odometry_scale), cvRound(first.rows * odometry_scale)};
             detector.warmUp(keyframe_size);
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
             cslam::Keyframe kf;
             kf.id = static_cast<cslam::KeyframeId>(i);
             kf.name = names[i];
-            kf.image_path = (dataset / "cam0" / names[i]).string();
+            kf.image_path = (fs::path(cslam::imageDir(dataset.string(), "cam0")) / names[i]).string();
             kf.image_size = keyframe_size;
             kf.image_scale = odometry_scale;
             if (const auto it = poses.find(names[i]); it != poses.end()) kf.T_world_cam = it->second;

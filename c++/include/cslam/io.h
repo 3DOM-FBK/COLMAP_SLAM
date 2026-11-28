@@ -62,4 +62,12 @@ std::vector<std::string> readNames(const std::string& path);
 // Rotation part of T as a unit quaternion [qw, qx, qy, qz].
 cv::Vec4d rotationToQuaternion(const cv::Matx44d& T);
 
+// Image folder of a camera ("cam0", "cam1") in a dataset. Two layouts work:
+//   dataset/cam0/<image>        (CARLA, colmap-odometry)
+//   dataset/cam0/data/<image>   (EuRoC / ASL: pass the mav0/ folder)
+// Returns the subfolder relative to dataset/cam: "" or "data".
+std::string imageSubdir(const std::string& dataset, const std::string& cam);
+// dataset/cam/<imageSubdir>
+std::string imageDir(const std::string& dataset, const std::string& cam);
+
 }  // namespace cslam
