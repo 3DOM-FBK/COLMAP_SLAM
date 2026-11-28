@@ -8,7 +8,7 @@
 
 // ---------------------------------------------------------- colmap-odometry --
 // colmap-odometry's C++ version is a single source file with its own main(),
-// third_party/colmap-odometry/c++/src/orb_matching.cpp. It is compiled here
+// third_party/colmap-odometry/c++/src/matching.cpp. It is compiled here
 // unchanged, inside a namespace and with main() renamed, so this module can use
 // its classes (StereoOdometry, MonoOdometry, loadFrame, ...) without copying it.
 //
@@ -16,23 +16,32 @@
 // its own #includes are no-ops (include guards) and only its code ends up in
 // cslam::colmap_odometry.
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <PoseLib/poselib.h>
 #include <opencv2/opencv.hpp>
 
+#ifdef COLMAP_ODOMETRY_WITH_ONNX  // ALIKED / XFeat (deep_features.h)
+#include <dlfcn.h>
+#include <onnxruntime_cxx_api.h>
+#endif
+
 namespace cslam::colmap_odometry {
 #define main colmap_odometry_main
-#include "orb_matching.cpp"
+#include "matching.cpp"
 #undef main
 }  // namespace cslam::colmap_odometry
 
@@ -87,8 +96,13 @@ struct OdometryModule::Impl {
         calib = co::loadCalibration(options.calibration_file, mono ? "" : options.rig_file,
                                     options.scale);
         feature_type = co::parseFeatureType(options.detector);  // throws if not orb / sift
-        detector0 = co::createDetector(feature_type, options.num_features);
-        detector1 = co::createDetector(feature_type, options.num_features);
+        const std::string models_dir =
+            options.models_dir.empty() ? co::kDefaultModelsDir : options.models_dir;
+        detector0 = co::createDetector(feature_type, options.num_features, models_dir,
+                                       options.feature_device);
+        detector1 = mono ? detector0  // unused in mono
+                         : co::createDetector(feature_type, options.num_features, models_dir,
+                                              options.feature_device);
         stereo_vo.emplace(calib, solver, timings);
         mono_vo.emplace(calib.K0, solver, timings, calib.dist0);
 

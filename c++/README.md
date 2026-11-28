@@ -29,11 +29,11 @@ Modules don't know about threads or about each other. They report results throug
 
 The odometry module uses colmap-odometry from the submodule, [third_party/colmap-odometry/c++](../third_party/colmap-odometry/c++), and doesn't copy any of it.
 
-colmap-odometry's C++ version is a single file, `src/orb_matching.cpp`, with its own `main()`. [odometry_module.cpp](src/odometry/odometry_module.cpp) compiles that file unchanged, inside the namespace `cslam::colmap_odometry` and with `main()` renamed, and uses its classes (`StereoOdometry`, `MonoOdometry`, `loadFrame`, ...). On top of that, the module selects the keyframes and publishes them.
+colmap-odometry's C++ version is a single file, `src/matching.cpp`, with its own `main()`. [odometry_module.cpp](src/odometry/odometry_module.cpp) compiles that file unchanged, inside the namespace `cslam::colmap_odometry` and with `main()` renamed, and uses its classes (`StereoOdometry`, `MonoOdometry`, `loadFrame`, ...). On top of that, the module selects the keyframes and publishes them.
 
 This works with tag `0.2.0`, but it depends on colmap-odometry's internal function names. If colmap-odometry moves its odometry into a library with a header, the module should use that instead.
 
-For stereo keyframes, the module also passes on the 3D points that colmap-odometry triangulated from cam0 and cam1, in the cam0 frame, with the cam0 keypoint of each. They are not recomputed. This needs a small addition to colmap-odometry: `StepResult::points3d` in `orb_matching.cpp`, 5 lines, backwards compatible. There are two more changes:
+For stereo keyframes, the module also passes on the 3D points that colmap-odometry triangulated from cam0 and cam1, in the cam0 frame, with the cam0 keypoint of each. They are not recomputed. This needs a small addition to colmap-odometry: `StepResult::points3d` in `matching.cpp`, 5 lines, backwards compatible. There are two more changes:
 
 - **Mono constant-velocity check:** it needs `MonoOdometry::setLastPose` (11 lines).
 - **OPENCV camera model:** it changes `readIntrinsics`, triangulation, PnP and the essential matrix. PINHOLE files behave as before.

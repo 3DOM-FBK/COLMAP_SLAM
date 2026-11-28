@@ -26,8 +26,12 @@ inline const char* kOdometryUsage =
     "  --delay MS        GUI: wait between frames (default 0)\n"
     "  --scale S          resize images by S before feature extraction (default 1)\n"
     "  --pnp opencv|poselib  resection solver (default opencv)\n"
-    "  --detector orb|sift  local features (default orb; sift = OpenCV SIFT, slower)\n"
+    "  --detector orb|sift|aliked|xfeat  local features (default orb). sift: OpenCV\n"
+    "                     SIFT, slower. aliked, xfeat: learned, ONNX Runtime (GPU)\n"
     "  --features N       features per image (default 2000)\n"
+    "  --models DIR       ONNX models of aliked / xfeat (default: colmap-odometry's\n"
+    "                     c++/models, exported with its models/export_models.sh)\n"
+    "  --feature-device D aliked / xfeat on cuda (default, CPU fallback) or cpu\n"
     "  --sequential       cam0 and cam1 one after the other\n"
     "  --single-core      as --sequential, and OpenCV internal threads off\n"
     "  --kf-translation D new keyframe after moving D (default 1.0, 0 = off)\n"
@@ -102,6 +106,8 @@ inline OptionParser odometryOptions(int argc, char** argv, OdometryOptions& o, b
         else if (arg == "--pnp" && v) o.pnp = argv[++i];
         else if (arg == "--features" && v) o.num_features = std::stoi(argv[++i]);
         else if (arg == "--detector" && v) o.detector = argv[++i];
+        else if (arg == "--models" && v) o.models_dir = argv[++i];
+        else if (arg == "--feature-device" && v) o.feature_device = argv[++i];
         else if (arg == "--kf-translation" && v) o.kf_min_translation = std::stod(argv[++i]);
         else if (arg == "--kf-rotation" && v) o.kf_min_rotation_deg = std::stod(argv[++i]);
         else if (arg == "--kf-max-gap" && v) o.kf_max_frame_gap = std::stoi(argv[++i]);
