@@ -101,7 +101,8 @@ struct OdometryModule::Impl {
                (options.kf_max_frame_gap > 0 && frames_since_kf >= options.kf_max_frame_gap);
     }
 
-    KeyframePtr makeKeyframe(const co::Frame& f, const FrameResult& r) const {
+    KeyframePtr makeKeyframe(const co::Frame& f, const co::StepResult& step,
+                             const FrameResult& r) const {
         auto kf = std::make_shared<Keyframe>();
         kf->id = next_kf_id;
         kf->frame_index = r.frame_index;
@@ -114,6 +115,13 @@ struct OdometryModule::Impl {
         kf->keypoints = f.kp0;
         kf->descriptors = f.desc0;  // shared, never modified after this frame
         kf->image = f.img0;
+        // Stereo: the points colmap-odometry triangulated for this frame (cam0
+        // frame), with the cam0 keypoint of each. Not recomputed here.
+        if (!mono && step.points3d.size() == step.matches.size()) {
+            kf->points3d = step.points3d;
+            kf->point_keypoints.reserve(step.matches.size());
+            for (const auto& m : step.matches) kf->point_keypoints.push_back(m.queryIdx);
+        }
         return kf;
     }
 
@@ -196,7 +204,7 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
         if (m.isKeyframe(r)) {
             r.is_keyframe = true;
             r.keyframe_id = m.next_kf_id;
-            KeyframePtr kf = m.makeKeyframe(frame, r);
+            KeyframePtr kf = m.makeKeyframe(frame, step, r);
             ++m.next_kf_id;
             m.last_kf_pose = r.T_world_cam;
             m.frames_since_kf = 0;

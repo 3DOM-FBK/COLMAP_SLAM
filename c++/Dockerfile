@@ -64,7 +64,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl unzip \
     && ldconfig \
     && rm -rf /tmp/ort /tmp/deps
 
-# 4. Dependencies of the pose-graph module go here when it is implemented.
+# 4. GTSAM, for the pose-graph module (Ubuntu 24.04 package, 4.2.0, built
+#    with the system Eigen like PoseLib).
+#    GTSAMConfig.cmake looks for these Boost components, TBB, METIS and
+#    SuiteSparse (ccolamd, linked by the gtsam target). The
+#    package's CMake exports also list libCppUnitLite.a (GTSAM's unit-test
+#    library), which the package does not ship: an empty archive stands in for
+#    it so find_package(GTSAM) works. It is never linked.
+RUN apt-get update && apt-get install -y --no-install-recommends libgtsam-dev \
+        libboost-serialization-dev libboost-system-dev libboost-filesystem-dev \
+        libboost-thread-dev libboost-program-options-dev libboost-date-time-dev \
+        libboost-timer-dev libboost-chrono-dev libboost-regex-dev libtbb-dev libmetis-dev \
+        libsuitesparse-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && ar rc /usr/lib/x86_64-linux-gnu/libCppUnitLite.a
 
 # 5. Work folder: the repository is mounted at /workspace by run_docker.sh
 WORKDIR /workspace/c++

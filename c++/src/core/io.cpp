@@ -118,6 +118,24 @@ cv::Vec4d rotationToQuaternion(const cv::Matx44d& T) {
     return {w / n, x / n, y / n, z / n};
 }
 
+LoopWriter::LoopWriter(const std::string& path) : file_(path) {
+    if (!file_) throw std::runtime_error("Cannot write " + path);
+    file_ << "# query_id match_id query_name match_name similarity verified matches inliers"
+             " tx ty tz qw qx qy qz\n";
+}
+
+void LoopWriter::write(const LoopCandidate& loop, const std::string& query_name,
+                       const std::string& match_name) {
+    const cv::Matx44d& T = loop.T_query_match;
+    const cv::Vec4d q = rotationToQuaternion(T);
+    file_ << loop.query << ' ' << loop.match << ' ' << query_name << ' ' << match_name << ' '
+          << std::fixed << std::setprecision(4) << loop.score << ' ' << (loop.verified ? 1 : 0)
+          << ' ' << loop.num_matches << ' ' << loop.num_inliers << std::setprecision(6) << ' '
+          << T(0, 3) << ' ' << T(1, 3) << ' ' << T(2, 3) << ' ' << q[0] << ' ' << q[1] << ' '
+          << q[2] << ' ' << q[3] << std::defaultfloat << '\n';
+    file_.flush();
+}
+
 std::vector<std::pair<std::string, cv::Matx44d>> readTrajectory(const std::string& path) {
     std::ifstream file(path);
     if (!file) throw std::runtime_error("Cannot read " + path);

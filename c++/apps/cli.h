@@ -9,6 +9,7 @@
 #include <opencv2/highgui.hpp>
 
 #include "cslam/odometry/odometry_module.h"
+#include "cslam/pgo/pose_graph.h"
 #include "cslam/vloop/vloop_detector.h"
 
 namespace cslam::cli {
@@ -41,7 +42,18 @@ inline const char* kVLoopUsage =
     "  --loop-similarity S  cosine similarity for a tentative loop (default 0.45)\n"
     "  --loop-exclude N   never match the last N keyframes (default 30)\n"
     "  --vloop-color      NetVLAD on the colour image read from disk (default: the\n"
-    "                     grayscale keyframe image in memory)\n";
+    "                     grayscale keyframe image in memory)\n"
+    "  --no-verify        keep loops tentative (no local matching + resection)\n"
+    "  --loop-inliers N   resection inliers for a verified loop (default 20)\n"
+    "  --loop-reproj PX   resection RANSAC threshold in pixels (default 2)\n";
+
+inline const char* kPoseGraphUsage =
+    "pose graph (standard deviations of the relative-pose observations):\n"
+    "  --odom-sigma-rot R    odometry rotation, rad (default 0.01)\n"
+    "  --odom-sigma-trans T  odometry translation, m (default 0.05)\n"
+    "  --loop-sigma-rot R    loop rotation, rad (default 0.02)\n"
+    "  --loop-sigma-trans T  loop translation, m (default 0.1)\n"
+    "  --loop-cauchy C       robust kernel scale for loops, 0 = none (default 1)\n";
 
 // Parses one option at argv[i]; advances i past its value. Returns false if
 // `arg` is not one of these options.
@@ -93,6 +105,22 @@ inline OptionParser vloopOptions(int argc, char** argv, VLoopOptions& o) {
         else if (arg == "--loop-similarity" && v) o.min_similarity = std::stod(argv[++i]);
         else if (arg == "--loop-exclude" && v) o.exclude_recent = std::stoi(argv[++i]);
         else if (arg == "--vloop-color") o.color_from_disk = true;
+        else if (arg == "--no-verify") o.verify = false;
+        else if (arg == "--loop-inliers" && v) o.min_inliers = std::stoi(argv[++i]);
+        else if (arg == "--loop-reproj" && v) o.max_reproj_error = std::stod(argv[++i]);
+        else return false;
+        return true;
+    };
+}
+
+inline OptionParser poseGraphOptions(int argc, char** argv, PoseGraphOptions& o) {
+    return [=, &o](const std::string& arg, int& i) {
+        const bool v = i + 1 < argc;
+        if (arg == "--odom-sigma-rot" && v) o.odom_sigma_rot = std::stod(argv[++i]);
+        else if (arg == "--odom-sigma-trans" && v) o.odom_sigma_trans = std::stod(argv[++i]);
+        else if (arg == "--loop-sigma-rot" && v) o.loop_sigma_rot = std::stod(argv[++i]);
+        else if (arg == "--loop-sigma-trans" && v) o.loop_sigma_trans = std::stod(argv[++i]);
+        else if (arg == "--loop-cauchy" && v) o.loop_cauchy = std::stod(argv[++i]);
         else return false;
         return true;
     };
@@ -137,6 +165,19 @@ inline void printFrame(const FrameResult& r) {
               << " inliers, position [" << T(0, 3) << ", " << T(1, 3) << ", " << T(2, 3) << "] ("
               << r.status << ")";
     if (r.is_keyframe) std::cout << " -> keyframe " << r.keyframe_id;
+    std::cout << "\n";
+}
+
+inline void printLoop(const LoopCandidate& loop, const std::string& query_name,
+                      const std::string& match_name) {
+    std::cout << (loop.verified ? "Verified loop" : "Tentative loop") << ": keyframe " << loop.query
+              << " (" << query_name << ") <-> " << loop.match << " (" << match_name
+              << "), similarity " << loop.score << ", matches " << loop.num_matches << ", inliers "
+              << loop.num_inliers;
+    if (loop.verified) {
+        const cv::Matx44d& T = loop.T_query_match;
+        std::cout << ", t = [" << T(0, 3) << ", " << T(1, 3) << ", " << T(2, 3) << "]";
+    }
     std::cout << "\n";
 }
 

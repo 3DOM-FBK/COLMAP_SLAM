@@ -1,29 +1,27 @@
 # COLMAP-SLAM: C++ version
 
-> Work in progress: the odometry and vloop-detector modules are implemented, the pose-graph module is not yet.
-
 ## Architecture
 
 COLMAP-SLAM runs three modules in parallel, each on its own thread:
 
 ```
-                 Keyframe                    LoopCandidate
+                 Keyframe                  verified loops
  ┌──────────┐ ──────────────> ┌────────────────┐ ──────────────> ┌────────────┐
- │ odometry │                 │ vloop-detector │                 │ pose-graph │ ──> OptimizedPoses
+ │ odometry │                 │ vloop-detector │                 │ pose-graph │ ──> optimized poses
  └──────────┘ ──────────────────────────────────────────────────> └────────────┘
-                 Keyframe (odometry edges)
+                 pose of every frame (odometry edges)
 ```
 
-| Module | Input | Output | Status |
-|---|---|---|---|
-| **odometry** | images (`cam0/`, `cam1/`) | pose of each image, keyframes | done |
-| **vloop-detector** | keyframes | tentative loops (pairs of similar keyframes) | done (no geometric verification yet) |
-| **pose-graph** | keyframes, loops | optimized keyframe poses | to do |
+| Module | Input | Output |
+|---|---|---|
+| **odometry** | images (`cam0/`, `cam1/`) | pose of each frame, keyframes |
+| **vloop-detector** | keyframes | loops: tentative (retrieval), verified (resection, relative pose) |
+| **pose-graph** | pose of every frame, verified loops | optimized pose of every frame |
 
 The data types are in [include/cslam/types.h](include/cslam/types.h): `Keyframe`, `LoopCandidate` and `OptimizedPoses`.
 
 - **In one process** (`colmap_slam`), modules are connected by a thread-safe `Channel<T>` ([include/cslam/channel.h](include/cslam/channel.h)).
-- **Standalone**, each module has its own executable and exchanges files with the others ([include/cslam/io.h](include/cslam/io.h)). `cslam_odometry` writes `trajectory.txt` and `keyframes.txt`, and `cslam_vloop` reads them back.
+- **Standalone**, each module has its own executable and exchanges files with the others ([include/cslam/io.h](include/cslam/io.h)). `cslam_odometry` writes `trajectory.txt` and `keyframes.txt`, which `cslam_vloop` reads. `cslam_pgo` reads `trajectory.txt` and `loops.txt`.
 
 Modules don't know about threads or about each other. They report results through callbacks or return values, and the executable decides where the results go: a channel or files.
 
@@ -35,13 +33,20 @@ colmap-odometry's C++ version is a single file, `src/orb_matching.cpp`, with its
 
 This works with tag `0.2.0`, but it depends on colmap-odometry's internal function names. If colmap-odometry moves its odometry into a library with a header, the module should use that instead.
 
+For stereo keyframes, the module also passes on the 3D points that colmap-odometry triangulated from cam0 and cam1, in the cam0 frame, with the cam0 keypoint of each. They are not recomputed. This needs a small addition to colmap-odometry: `StepResult::points3d` in `orb_matching.cpp`, 5 lines, backwards compatible. It isn't in tag `0.2.0` yet.
+
 ### vloop-detector
 
-[vloop_detector.h](include/cslam/vloop/vloop_detector.h) receives each keyframe and works in three steps:
+[vloop_detector.h](include/cslam/vloop/vloop_detector.h) receives each keyframe and works in four steps:
 
 1. **Descriptor:** it computes a [NetVLAD](https://github.com/Relja/netvlad) global descriptor: VGG16 + NetVLAD + PCA whitening, 4096 values, with the Pitts30k weights. The descriptor is computed from the grayscale keyframe image in memory, or from the colour image on disk with `--vloop-color`.
-2. **Memory:** it keeps only the descriptor (16 KB per keyframe). The keyframe itself is released as soon as the descriptor is computed.
-3. **Search:** it compares the new descriptor with every older keyframe except the last 30 (cosine similarity). If the best similarity is at least `--loop-similarity`, it reports a *tentative* loop, `LoopCandidate::verified = false`. Geometric verification is not implemented yet.
+2. **Memory:** it keeps, per keyframe, the global descriptor, the cam0 keypoints and ORB descriptors, and the 3D points from colmap-odometry. The image is not kept. The keyframe itself is released as soon as this is stored. On CARLA with 2000 ORB features this is about 115 KB per keyframe, so 151 MB for 1306 keyframes.
+3. **Search:** it compares the new descriptor with every older keyframe except the last 30 (cosine similarity). If the best similarity is at least `--loop-similarity`, it is a *tentative* loop.
+4. **Verification:** the 3D points of the old keyframe are matched to the keypoints of the new one by ORB descriptors with a ratio test. Then cam0 of the new keyframe is resected on them with PoseLib (P3P LO-RANSAC + non-linear refinement, 2 px). With at least `--loop-inliers` inliers (default 20), the loop is *verified*: `LoopCandidate::verified = true`, with the relative pose `T_query_match` (`p_query = T * p_match`, cam0 frames, metres). The detector keeps every verified loop (`verifiedLoops()`) for the pose-graph module.
+
+Verification needs the 3D points, so it works with stereo only. Mono keyframes, and the standalone `cslam_vloop`, which has no features, keep their loops tentative.
+
+On CARLA frames 100–1500, 177 of the 196 tentative loops are verified, and all 177 are true. Compared with the ground truth, the distance between the two cameras is off by 0.06 m (median, 90% within 0.5 m, worst 3.4 m), and the rotation angle by 0.09° (median, worst 8.4°). The 19 loops that stayed tentative had at most 19 inliers.
 
 NetVLAD runs on the GPU through [ONNX Runtime](https://onnxruntime.ai/) (CUDA). Its input is the keyframe image downsampled by `--vloop-scale` (default 0.5). For example, with odometry `--scale 0.5` the 1920×1080 images become 960×540 keyframes and a 480×270 NetVLAD input. If there is no GPU, or no NVIDIA driver in the container, it prints the reason and runs on the CPU. `--vloop-device cpu` forces the CPU.
 
@@ -57,6 +62,26 @@ On the GPU the vloop-detector keeps up with the odometry, about one keyframe beh
 
 No C++ NetVLAD is maintained upstream, so the model is exported once from PyTorch to ONNX, as described below.
 
+### Pose graph
+
+[pose_graph.h](include/cslam/pgo/pose_graph.h) builds a [GTSAM](https://gtsam.org/) factor graph with only relative-pose observations:
+
+- **Nodes:** one `Pose3` per frame, all frames and not only keyframes: the pose of cam0 in the world.
+- **Odometry edges:** between consecutive frames, the relative pose from colmap-odometry. Standard deviations are 0.01 rad and 0.05 m, the same defaults as the Python version. When colmap-odometry lost tracking and kept the previous pose, the motion is unknown, so that edge is nearly free (1 rad, 10 m).
+- **Loop edges:** `T_query_match` of every verified loop, between the two keyframes' frames. Standard deviations are 0.02 rad and 0.1 m, with a robust Cauchy kernel so a wrong loop does less damage. Tentative loops are not used.
+- **Prior:** the first frame is fixed. It defines the world frame.
+
+It is optimized with iSAM2, incrementally. In `colmap_slam` the pose graph runs on its own thread: it takes all the frames and loops queued since its last update and optimizes once. A new frame starts from the corrected previous pose, so after a loop the trajectory continues from the corrected position.
+
+On CARLA frames 100–1500 (1311 frames, 177 loop edges), each trajectory is rigidly aligned to the ground truth:
+
+| | ATE RMSE | median | max | last frame |
+|---|---|---|---|---|
+| odometry | 6.63 m | 6.15 m | 12.38 m | 4.40 m |
+| pose graph | **2.35 m** | **1.14 m** | 7.97 m | 1.22 m |
+
+An iSAM2 update takes 2.3 ms on average, 38 ms at most, after a loop. The standalone `cslam_pgo`, which optimizes everything at once, gives the same result (RMSE 2.34 m).
+
 ## Layout
 
 ```
@@ -69,18 +94,19 @@ c++/
 │   ├── io.h                     trajectory and keyframe files
 │   ├── viewer.h                 trajectory window (frames, keyframes, loops)
 │   ├── odometry/odometry_module.h
-│   └── vloop/                   netvlad.h, vloop_detector.h
-├── src/                         core/, odometry/, vloop/
+│   ├── vloop/                   netvlad.h, vloop_detector.h
+│   └── pgo/pose_graph.h
+├── src/                         core/, odometry/, vloop/, pgo/
 ├── apps/
 │   ├── cli.h                    command-line options
 │   ├── cslam_odometry.cpp       module 1 standalone
 │   ├── cslam_vloop.cpp          module 2 standalone
+│   ├── cslam_pgo.cpp            module 3 standalone
 │   └── colmap_slam.cpp          all modules, in parallel
 ├── models/                      NetVLAD export (export_netvlad.py, Dockerfile.export)
+├── deps/                        optional local copy of the ONNX Runtime package
 └── calibration/                 CARLA, in the C++ colmap-odometry format
 ```
-
-The pose-graph module will follow the same pattern: `include/cslam/pgo/`, `src/pgo/` and `apps/cslam_pgo.cpp`.
 
 ## Build
 
@@ -101,14 +127,15 @@ cmake -S . -B build
 cmake --build build -j
 ```
 
-This builds four executables:
+This builds five executables:
 
 | Executable | What it runs |
 |---|---|
-| `build/colmap_odometry` | upstream colmap-odometry, built unchanged from the submodule |
+| `build/colmap_odometry` | upstream colmap-odometry (from the submodule) |
 | `build/cslam_odometry` | odometry standalone: writes `trajectory.txt` and `keyframes.txt` |
-| `build/cslam_vloop` | vloop-detector standalone, on the keyframes of an odometry run: writes `loops.txt` |
-| `build/colmap_slam` | full pipeline: odometry and vloop-detector in parallel |
+| `build/cslam_vloop` | vloop-detector standalone, on the keyframes of an odometry run: writes `loops.txt` (tentative only) |
+| `build/cslam_pgo` | pose graph standalone, on a `colmap_slam` run: writes `trajectory_optimized.txt` |
+| `build/colmap_slam` | full pipeline: odometry, vloop-detector and pose graph in parallel |
 
 ### NetVLAD model (once)
 
@@ -144,6 +171,14 @@ Run any executable with `--help` for all options:
 - **Odometry:** `--scale`, `--pnp`, `--features`, `--sequential`, `--single-core` and `--report` are passed to colmap-odometry.
 - **Frame interval:** `--first-frame` and `--last-frame` process only that part of the sequence (0-based indices in `cam0/`, inclusive).
 - **Keyframes:** `--kf-translation`, `--kf-rotation` and `--kf-max-gap` set when a new keyframe is created (defaults: 1 m, 10°, 10 frames).
+- **Verification:** `--loop-inliers` (default 20), `--loop-reproj` (RANSAC threshold, default 2 px) and `--no-verify`.
+- **Pose graph:** `--odom-sigma-rot`, `--odom-sigma-trans`, `--loop-sigma-rot`, `--loop-sigma-trans` and `--loop-cauchy` (0 turns the robust kernel off).
+
+To run the pose graph alone on the output of `colmap_slam`:
+
+```bash
+./build/cslam_pgo output -o output --gui
+```
 - **vloop-detector:** `--vloop-device cuda|cpu`, `--loop-similarity` (default 0.45, see below), `--loop-exclude` (default 30), `--vloop-scale` (NetVLAD input = keyframe image × scale, default 0.5) and `--vloop-color`. For `cslam_vloop`, also pass the odometry's `--scale`, so the NetVLAD input has the same size as in `colmap_slam`.
 
 ### Loop threshold
@@ -170,7 +205,9 @@ With `--gui`, the **trajectory** window shows a top view (x, z):
 |---|---|
 | small green dot | frame |
 | orange circle | keyframe |
-| red line | tentative loop, between its two keyframes |
+| thin red line | tentative loop, between its two keyframes |
+| thick yellow line | verified loop (resection with enough inliers) |
+| blue line | trajectory after the pose graph, redrawn after each loop |
 | white dot | current position |
 
 The header shows the counts, the odometry time per frame, and the vloop-detector's time and delay. The matches window comes from colmap-odometry. Keys: `q` / `ESC` quit, `space` pause.
@@ -186,5 +223,6 @@ This is the inverse of the rig files in the top-level `calibration/` folder (use
 | File | Content |
 |---|---|
 | `trajectory.txt` | pose of every image: `image_name tx ty tz qw qx qy qz`, cam0 camera-to-world, same format as the Python version |
+| `trajectory_optimized.txt` | pose of every frame after the pose graph, same format as `trajectory.txt` |
 | `keyframes.txt` | image name of every keyframe, one per line (the line number is the keyframe id) |
-| `loops.txt` | tentative loops: `query_id match_id query_name match_name similarity` |
+| `loops.txt` | loops: `query_id match_id query_name match_name similarity verified matches inliers tx ty tz qw qx qy qz`. The pose is `T_query_match` (`p_query = T * p_match`), and it is meaningful only when `verified` is 1 |

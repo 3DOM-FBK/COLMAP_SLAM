@@ -26,6 +26,8 @@ find_package(PoseLib REQUIRED)
 find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime REQUIRED)
 find_library(ONNXRUNTIME_LIBRARY onnxruntime REQUIRED)
 
+find_package(GTSAM REQUIRED)  # Ubuntu package libgtsam-dev (Dockerfile)
+
 # ---------------------------------------------------------------- libraries --
 # Shared types (keyframes, loop candidates), channels, file I/O and the
 # trajectory viewer. Every module depends on this and only on this, so modules
@@ -42,12 +44,16 @@ target_link_libraries(cslam_odometry_module PUBLIC cslam_core PRIVATE PoseLib::P
 set_property(SOURCE src/odometry/odometry_module.cpp APPEND PROPERTY
              OBJECT_DEPENDS "${COLMAP_ODOMETRY_SOURCE}")
 
-# Module 2: vloop-detector (NetVLAD global descriptors, tentative loops).
+# Module 2: vloop-detector (NetVLAD retrieval, tentative loops, verification
+# by resection with PoseLib).
 add_library(cslam_vloop_module src/vloop/netvlad.cpp src/vloop/vloop_detector.cpp)
 target_include_directories(cslam_vloop_module PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
-target_link_libraries(cslam_vloop_module PUBLIC cslam_core PRIVATE ${ONNXRUNTIME_LIBRARY} ${CMAKE_DL_LIBS})
+target_link_libraries(cslam_vloop_module PUBLIC cslam_core
+                      PRIVATE ${ONNXRUNTIME_LIBRARY} ${CMAKE_DL_LIBS} PoseLib::PoseLib)
 
-# Module 3 (pose-graph optimization): to do.
+# Module 3: pose-graph optimization (GTSAM iSAM2, relative poses only).
+add_library(cslam_pgo_module src/pgo/pose_graph.cpp)
+target_link_libraries(cslam_pgo_module PUBLIC cslam_core PRIVATE gtsam)
 
 # -------------------------------------------------------------- executables --
 # Upstream colmap-odometry executable, built unchanged from the submodule.
@@ -62,6 +68,10 @@ target_link_libraries(cslam_odometry PRIVATE cslam_odometry_module)
 add_executable(cslam_vloop apps/cslam_vloop.cpp)
 target_link_libraries(cslam_vloop PRIVATE cslam_vloop_module)
 
+# Module 3 standalone: trajectory.txt + loops.txt -> trajectory_optimized.txt.
+add_executable(cslam_pgo apps/cslam_pgo.cpp)
+target_link_libraries(cslam_pgo PRIVATE cslam_pgo_module)
+
 # Full pipeline: all modules in one process, on parallel threads.
 add_executable(colmap_slam apps/colmap_slam.cpp)
-target_link_libraries(colmap_slam PRIVATE cslam_odometry_module cslam_vloop_module)
+target_link_libraries(colmap_slam PRIVATE cslam_odometry_module cslam_vloop_module cslam_pgo_module)

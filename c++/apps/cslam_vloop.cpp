@@ -52,8 +52,11 @@ int main(int argc, char** argv) {
 
         const fs::path out = common.output_dir;
         fs::create_directories(out);
-        std::ofstream loops_file(out / "loops.txt");
-        loops_file << "# query_id match_id query_name match_name similarity\n";
+        cslam::LoopWriter loops_file((out / "loops.txt").string());
+        // The keyframe files hold only names and poses: no local features or 3D
+        // points, so loops found here cannot be verified (they stay tentative).
+        std::cout << "Standalone run: loops are not verified (no local features / 3D points; "
+                     "use colmap_slam for verified loops)\n";
 
         cslam::VLoopDetector detector(vloop_options);
         cv::Size keyframe_size;  // image size * odometry scale
@@ -100,11 +103,8 @@ int main(int argc, char** argv) {
             total_ms += r.time_ms;
             if (r.loop) {
                 const cslam::LoopCandidate& loop = *r.loop;
-                std::cout << "Tentative loop: keyframe " << loop.query << " (" << names[loop.query]
-                          << ") <-> " << loop.match << " (" << names[loop.match]
-                          << "), similarity " << loop.score << "\n";
-                loops_file << loop.query << ' ' << loop.match << ' ' << names[loop.query] << ' '
-                           << names[loop.match] << ' ' << loop.score << '\n';
+                cslam::cli::printLoop(loop, names[loop.query], names[loop.match]);
+                loops_file.write(loop, names[loop.query], names[loop.match]);
                 viewer.addLoop(loop);
             }
             if (common.gui) {

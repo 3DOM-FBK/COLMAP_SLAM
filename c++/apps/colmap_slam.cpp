@@ -1,10 +1,12 @@
 // COLMAP-SLAM: all modules in one process, each on its own thread.
 //
-//   main thread   odometry ──KeyframePtr──> Channel
-//   vloop thread  Channel ──> vloop-detector ──LoopCandidate──> pose-graph (to do)
+//   main thread   odometry ──KeyframePtr──> vloop channel
+//                          ──every frame──> pose-graph channel
+//   vloop thread  vloop channel ──> vloop-detector ──verified loops──> pose-graph channel
+//   pgo thread    pose-graph channel ──> pose graph (GTSAM iSAM2)
 //
-// A keyframe lives in memory only until the vloop-detector has computed its
-// global descriptor: the channel and this thread hold the last references.
+// A keyframe lives in memory only until the vloop-detector has stored its
+// global descriptor, local features and 3D points.
 //
 // Odometry runs on the main thread because OpenCV's GUI must be used from it.
 #include <atomic>
@@ -12,25 +14,55 @@
 #include <fstream>
 #include <iostream>
 #include <thread>
+#include <variant>
 
 #include "cli.h"
 #include "cslam/channel.h"
 #include "cslam/io.h"
+#include "cslam/pgo/pose_graph.h"
 #include "cslam/viewer.h"
+
+namespace {
+
+// Input of the pose-graph thread: an odometry frame or a verified loop.
+struct FrameInput {
+    std::size_t frame_index;
+    std::string name;
+    cv::Matx44d T_world_cam;
+    bool pose_updated;
+};
+using PoseGraphInput = std::variant<FrameInput, cslam::LoopCandidate>;
+
+// Waits for `done`, keeping the window responsive meanwhile.
+void waitFor(const std::atomic<bool>& done, cslam::Viewer& viewer, bool gui) {
+    while (!done) {
+        if (gui) {
+            viewer.show();
+            cv::waitKey(50);
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
     cslam::cli::CommonArgs common;
     cslam::OdometryOptions odometry_options;
     cslam::VLoopOptions vloop_options;
+    cslam::PoseGraphOptions pgo_options;
     bool report = false;
     std::vector<std::string> positional;
     const std::string usage =
         std::string(" <dataset_dir> <camera_calibration.yaml> [camera_rig.yaml] [options]\n\n") +
-        cslam::cli::kCommonUsage + cslam::cli::kOdometryUsage + cslam::cli::kVLoopUsage;
+        cslam::cli::kCommonUsage + cslam::cli::kOdometryUsage + cslam::cli::kVLoopUsage +
+        cslam::cli::kPoseGraphUsage;
     if (!cslam::cli::parse(argc, argv,
                            {cslam::cli::commonOptions(argc, argv, common),
                             cslam::cli::odometryOptions(argc, argv, odometry_options, report),
-                            cslam::cli::vloopOptions(argc, argv, vloop_options)},
+                            cslam::cli::vloopOptions(argc, argv, vloop_options),
+                            cslam::cli::poseGraphOptions(argc, argv, pgo_options)},
                            positional, 2, 3, usage)) {
         return 1;
     }
@@ -48,29 +80,32 @@ int main(int argc, char** argv) {
         cslam::VLoopDetector vloop(vloop_options);
         vloop.warmUp(odometry.imageSize());
         std::cout << "vloop-detector: NetVLAD on " << vloop.device() << "\n";
+        cslam::PoseGraph pose_graph(pgo_options);
         cslam::TrajectoryWriter trajectory((out / "trajectory.txt").string());
         std::ofstream keyframe_names(out / "keyframes.txt");
         cslam::Viewer viewer;
 
-        // odometry -> vloop-detector. Unbounded: the odometry never waits for
-        // NetVLAD; if the vloop-detector is slower, keyframes queue up here.
+        // Unbounded channels: no module ever waits for a slower one.
         struct QueuedKeyframe {
             cslam::KeyframePtr kf;
             int64 published;  // cv::getTickCount() when the odometry published it
         };
         cslam::Channel<QueuedKeyframe> keyframes;
-        std::atomic<bool> vloop_done{false};
+        cslam::Channel<PoseGraphInput> pose_graph_inputs;
+        std::atomic<bool> vloop_done{false}, pgo_done{false};
         double delay_sum_ms = 0.0, delay_max_ms = 0.0, process_sum_ms = 0.0;
 
+        // ------------------------------------------------------ vloop thread --
         std::thread vloop_thread([&] {
-            std::ofstream loops_file(out / "loops.txt");
-            loops_file << "# query_id match_id query_name match_name similarity\n";
+            cslam::LoopWriter loops_file((out / "loops.txt").string());
             std::vector<std::string> names;  // keyframe id -> image name
             try {
                 while (auto item = keyframes.pop()) {
                     names.push_back(item->kf->name);
                     const cslam::VLoopResult r = vloop.process(*item->kf);
-                    item->kf.reset();  // done with this keyframe: only its descriptor is kept
+                    // Done with this keyframe: the vloop-detector keeps only its
+                    // global descriptor, local features and 3D points.
+                    item->kf.reset();
 
                     // Delay = time from publication to the end of the loop search.
                     const double delay_ms = (cv::getTickCount() - item->published) * 1000.0 /
@@ -81,17 +116,15 @@ int main(int argc, char** argv) {
 
                     if (r.loop) {
                         const cslam::LoopCandidate& loop = *r.loop;
-                        std::cout << "Tentative loop: keyframe " << loop.query << " ("
-                                  << names[loop.query] << ") <-> " << loop.match << " ("
-                                  << names[loop.match] << "), similarity " << loop.score << "\n";
-                        loops_file << loop.query << ' ' << loop.match << ' ' << names[loop.query]
-                                   << ' ' << names[loop.match] << ' ' << loop.score << std::endl;
+                        cslam::cli::printLoop(loop, names[loop.query], names[loop.match]);
+                        loops_file.write(loop, names[loop.query], names[loop.match]);
                         viewer.addLoop(loop);
-                        // TODO: pose-graph module
+                        if (loop.verified) pose_graph_inputs.push(loop);
                     }
-                    viewer.setStatus("vloop", cv::format("keyframe %u, NetVLAD + search %.0f ms, "
-                                                         "delay %.0f ms, queue %zu",
-                                                         r.id, r.time_ms, delay_ms, keyframes.size()));
+                    viewer.setStatus("vloop", cv::format("keyframe %u, %.0f ms, delay %.0f ms, "
+                                                         "queue %zu, verified loops %zu",
+                                                         r.id, r.time_ms, delay_ms, keyframes.size(),
+                                                         vloop.verifiedLoops().size()));
                 }
             } catch (const std::exception& e) {
                 std::cerr << "vloop-detector error: " << e.what() << "\n";
@@ -100,6 +133,51 @@ int main(int argc, char** argv) {
             vloop_done = true;
         });
 
+        // -------------------------------------------------------- pgo thread --
+        std::vector<std::string> frame_names;  // written by the pgo thread only
+        std::size_t pgo_updates = 0;
+        double pgo_sum_ms = 0.0, pgo_max_ms = 0.0;
+        std::thread pgo_thread([&] {
+            try {
+                cv::TickMeter since_draw;
+                since_draw.start();
+                while (auto input = pose_graph_inputs.pop()) {
+                    // Take everything queued, then one iSAM2 update for all of it.
+                    do {
+                        if (const auto* f = std::get_if<FrameInput>(&*input)) {
+                            pose_graph.addFrame(f->frame_index, f->T_world_cam, f->pose_updated);
+                            if (frame_names.size() <= f->frame_index) frame_names.resize(f->frame_index + 1);
+                            frame_names[f->frame_index] = f->name;
+                        } else {
+                            pose_graph.addLoop(std::get<cslam::LoopCandidate>(*input));
+                        }
+                    } while ((input = pose_graph_inputs.tryPop()));
+
+                    const bool loops_added = pose_graph.update();
+                    ++pgo_updates;
+                    pgo_sum_ms += pose_graph.lastUpdateMs();
+                    pgo_max_ms = std::max(pgo_max_ms, pose_graph.lastUpdateMs());
+                    viewer.setStatus("pose graph", cv::format("%zu frames, %zu loop edges, update %.1f ms",
+                                                              pose_graph.numFrames(), pose_graph.numLoops(),
+                                                              pose_graph.lastUpdateMs()));
+                    // Redraw the optimized trajectory after a loop, or every 0.5 s.
+                    since_draw.stop();
+                    if (common.gui && (loops_added || since_draw.getTimeSec() > 0.5)) {
+                        std::vector<cv::Matx44d> poses;
+                        for (const auto& [frame, T] : pose_graph.estimate()) poses.push_back(T);
+                        viewer.setOptimized(poses);
+                        since_draw.reset();
+                    }
+                    since_draw.start();
+                }
+            } catch (const std::exception& e) {
+                std::cerr << "pose-graph error: " << e.what() << "\n";
+                pose_graph_inputs.close();
+            }
+            pgo_done = true;
+        });
+
+        // ----------------------------------------------------- main thread --
         cslam::OdometryCallbacks callbacks;
         callbacks.on_keyframe = [&](cslam::KeyframePtr kf) {
             keyframe_names << kf->name << '\n';
@@ -108,42 +186,57 @@ int main(int argc, char** argv) {
         callbacks.on_frame = [&](const cslam::FrameResult& r) {
             cslam::cli::printFrame(r);
             trajectory.write(r.name, r.T_world_cam);
+            pose_graph_inputs.push(FrameInput{r.frame_index, r.name, r.T_world_cam, r.pose_updated});
             if (common.gui) {
                 viewer.addFrame(r);
                 viewer.show();
             }
         };
 
+        auto shutdown = [&] {
+            keyframes.close();  // the vloop-detector finishes the queued keyframes
+            waitFor(vloop_done, viewer, common.gui);
+            vloop_thread.join();
+            pose_graph_inputs.close();  // after the last loop: the pose graph finishes
+            waitFor(pgo_done, viewer, common.gui);
+            pgo_thread.join();
+        };
         try {
             odometry.run(callbacks);
         } catch (...) {
-            keyframes.close();
-            vloop_thread.join();
+            shutdown();
             throw;
         }
-        keyframes.close();  // the vloop-detector finishes the queued keyframes, then returns
         if (keyframes.size() > 0) {
             std::cout << "Odometry done, vloop-detector: " << keyframes.size()
                       << " keyframes left in the queue\n";
         }
-        while (!vloop_done) {  // keep the window updated meanwhile
-            if (common.gui) {
-                viewer.show();
-                cv::waitKey(50);
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
+        shutdown();
+
+        // Final optimized trajectory, every frame.
+        const auto optimized = pose_graph.estimate();
+        {
+            cslam::TrajectoryWriter writer((out / "trajectory_optimized.txt").string());
+            for (const auto& [frame, T] : optimized) writer.write(frame_names[frame], T);
         }
-        vloop_thread.join();
 
         if (report) odometry.printTimings();
         const double n = std::max<double>(vloop.size(), 1);
-        std::cout << cv::format("vloop-detector (%s): %zu keyframes, NetVLAD + search %.1f ms per "
-                                "keyframe, delay after publication: mean %.1f ms, max %.1f ms\n",
+        std::cout << cv::format("vloop-detector (%s): %zu keyframes, %.1f ms per keyframe, delay "
+                                "after publication: mean %.1f ms, max %.1f ms\n",
                                 vloop.device().c_str(), vloop.size(), process_sum_ms / n,
                                 delay_sum_ms / n, delay_max_ms);
+        std::cout << cv::format("vloop-detector: %zu verified loops, %.1f MB of keyframe data in memory\n",
+                                vloop.verifiedLoops().size(), vloop.memoryBytes() / 1e6);
+        std::cout << cv::format("pose graph: %zu frames, %zu loop edges, %zu updates, %.1f ms mean, "
+                                "%.1f ms max\n",
+                                pose_graph.numFrames(), pose_graph.numLoops(), pgo_updates,
+                                pgo_sum_ms / std::max<std::size_t>(pgo_updates, 1), pgo_max_ms);
         std::cout << "Done. Results in " << out << "\n";
         if (common.gui) {
+            std::vector<cv::Matx44d> poses;
+            for (const auto& [frame, T] : optimized) poses.push_back(T);
+            viewer.setOptimized(poses);
             viewer.show();
             cslam::cli::waitForKey();
         }

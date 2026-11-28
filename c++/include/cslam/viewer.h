@@ -3,7 +3,9 @@
 // Draws frames, keyframes and tentative loops in different colours:
 //   frames      small green dots on the trajectory line
 //   keyframes   orange circles
-//   loops       red lines between the two keyframes of a tentative loop
+//   loops       thin red line between the two keyframes of a tentative loop,
+//               thick yellow line when the loop is verified (resection)
+//   optimized   blue line: trajectory after pose-graph optimization
 //
 // The add*() functions are thread-safe (e.g. loops arrive from the
 // vloop-detector thread). show() calls cv::imshow, so call it from the main
@@ -28,6 +30,9 @@ public:
 
     void addFrame(const FrameResult& r);  // frames without a pose update are skipped
     void addLoop(const LoopCandidate& loop);
+    // Trajectory from the pose graph (T_world_cam of every frame), drawn in
+    // blue over the odometry. Replaces the previous one.
+    void setOptimized(const std::vector<cv::Matx44d>& T_world_cam);
     // Free-text status line, e.g. "vloop: 120 keyframes, 35 ms".
     void setStatus(const std::string& key, const std::string& text);
 
@@ -41,6 +46,7 @@ private:
     std::vector<cv::Point2d> frames_;              // x, z of cam0
     std::map<KeyframeId, cv::Point2d> keyframes_;  // x, z of cam0
     std::vector<LoopCandidate> loops_;
+    std::vector<cv::Point2d> optimized_;           // x, z of cam0 after the pose graph
     std::map<std::string, std::string> status_;
     double frame_ms_ = 0.0;                        // smoothed odometry time per frame
 };

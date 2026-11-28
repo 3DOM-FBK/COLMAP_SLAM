@@ -14,6 +14,8 @@ const cv::Scalar kPath(0, 110, 0);
 const cv::Scalar kFrame(0, 220, 0);
 const cv::Scalar kKeyframe(0, 165, 255);
 const cv::Scalar kLoop(0, 0, 255);
+const cv::Scalar kVerifiedLoop(0, 230, 255);
+const cv::Scalar kOptimized(255, 150, 40);
 const cv::Scalar kCurrent(255, 255, 255);
 const cv::Scalar kText(230, 230, 230);
 }  // namespace
@@ -35,6 +37,14 @@ void Viewer::addLoop(const LoopCandidate& loop) {
     loops_.push_back(loop);
 }
 
+void Viewer::setOptimized(const std::vector<cv::Matx44d>& T_world_cam) {
+    std::vector<cv::Point2d> xz;
+    xz.reserve(T_world_cam.size());
+    for (const auto& T : T_world_cam) xz.emplace_back(T(0, 3), T(2, 3));
+    std::lock_guard<std::mutex> lock(mutex_);
+    optimized_ = std::move(xz);
+}
+
 void Viewer::setStatus(const std::string& key, const std::string& text) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_[key] = text;
@@ -46,9 +56,11 @@ cv::Mat Viewer::render() const {
     cv::Mat canvas(size_ + legend_h, size_, CV_8UC3, kBackground);
 
     double min_x = 0, max_x = 0, min_z = 0, max_z = 0;
-    for (const auto& p : frames_) {
-        min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x);
-        min_z = std::min(min_z, p.y); max_z = std::max(max_z, p.y);
+    for (const auto* points : {&frames_, &optimized_}) {
+        for (const auto& p : *points) {
+            min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x);
+            min_z = std::min(min_z, p.y); max_z = std::max(max_z, p.y);
+        }
     }
     const double span = std::max({max_x - min_x, max_z - min_z, 1.0});
     const double scale = 0.85 * size_ / span;
@@ -63,11 +75,20 @@ cv::Mat Viewer::render() const {
     }
     for (const auto& p : frames_) cv::circle(canvas, px(p), 1, kFrame, -1, cv::LINE_AA);
     for (const auto& [id, p] : keyframes_) cv::circle(canvas, px(p), 4, kKeyframe, 1, cv::LINE_AA);
-    for (const auto& loop : loops_) {
-        const auto a = keyframes_.find(loop.query), b = keyframes_.find(loop.match);
-        if (a != keyframes_.end() && b != keyframes_.end()) {
-            cv::line(canvas, px(a->second), px(b->second), kLoop, 2, cv::LINE_AA);
+    // Tentative loops first, so verified ones are drawn on top.
+    size_t num_verified = 0;
+    for (const bool verified : {false, true}) {
+        for (const auto& loop : loops_) {
+            if (loop.verified != verified) continue;
+            num_verified += verified;
+            const auto a = keyframes_.find(loop.query), b = keyframes_.find(loop.match);
+            if (a == keyframes_.end() || b == keyframes_.end()) continue;
+            cv::line(canvas, px(a->second), px(b->second), verified ? kVerifiedLoop : kLoop,
+                     verified ? 2 : 1, cv::LINE_AA);
         }
+    }
+    for (size_t i = 1; i < optimized_.size(); ++i) {
+        cv::line(canvas, px(optimized_[i - 1]), px(optimized_[i]), kOptimized, 2, cv::LINE_AA);
     }
     if (!frames_.empty()) cv::circle(canvas, px(frames_.back()), 5, kCurrent, -1, cv::LINE_AA);
 
@@ -78,8 +99,9 @@ cv::Mat Viewer::render() const {
         y += 20;
     };
     text(cv::format("top view (x, z)  span %.1f", span), kText);
-    text(cv::format("frames %zu  keyframes %zu  tentative loops %zu  odometry %.1f ms/frame",
-                    frames_.size(), keyframes_.size(), loops_.size(), frame_ms_), kText);
+    text(cv::format("frames %zu  keyframes %zu  loops %zu (verified %zu)  odometry %.1f ms/frame",
+                    frames_.size(), keyframes_.size(), loops_.size(), num_verified, frame_ms_),
+         kText);
     for (const auto& [key, s] : status_) text(key + ": " + s, kText);
 
     // Legend
@@ -89,8 +111,14 @@ cv::Mat Viewer::render() const {
     cv::putText(canvas, "frame", {30, ly + 5}, cv::FONT_HERSHEY_SIMPLEX, 0.5, kText, 1, cv::LINE_AA);
     cv::circle(canvas, {110, ly}, 4, kKeyframe, 1, cv::LINE_AA);
     cv::putText(canvas, "keyframe", {122, ly + 5}, cv::FONT_HERSHEY_SIMPLEX, 0.5, kText, 1, cv::LINE_AA);
-    cv::line(canvas, {220, ly}, {245, ly}, kLoop, 2, cv::LINE_AA);
+    cv::line(canvas, {220, ly}, {245, ly}, kLoop, 1, cv::LINE_AA);
     cv::putText(canvas, "tentative loop", {252, ly + 5}, cv::FONT_HERSHEY_SIMPLEX, 0.5, kText, 1,
+                cv::LINE_AA);
+    cv::line(canvas, {390, ly}, {415, ly}, kVerifiedLoop, 2, cv::LINE_AA);
+    cv::putText(canvas, "verified loop", {422, ly + 5}, cv::FONT_HERSHEY_SIMPLEX, 0.5, kText, 1,
+                cv::LINE_AA);
+    cv::line(canvas, {545, ly}, {570, ly}, kOptimized, 2, cv::LINE_AA);
+    cv::putText(canvas, "optimized", {577, ly + 5}, cv::FONT_HERSHEY_SIMPLEX, 0.5, kText, 1,
                 cv::LINE_AA);
     return canvas;
 }

@@ -32,6 +32,21 @@ private:
     std::ofstream file_;
 };
 
+// Loops, one per line:
+//   # query_id match_id query_name match_name similarity verified matches inliers
+//   #   tx ty tz qw qx qy qz
+// The pose is T_query_match (p_query = T * p_match), only meaningful when
+// verified = 1 (identity otherwise).
+class LoopWriter {
+public:
+    explicit LoopWriter(const std::string& path);
+    void write(const LoopCandidate& loop, const std::string& query_name,
+               const std::string& match_name);
+
+private:
+    std::ofstream file_;
+};
+
 // Reads a file written by TrajectoryWriter: (image name, T_world_cam) per line.
 std::vector<std::pair<std::string, cv::Matx44d>> readTrajectory(const std::string& path);
 
