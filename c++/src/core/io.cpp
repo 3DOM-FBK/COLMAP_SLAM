@@ -1,0 +1,134 @@
+#include "cslam/io.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+
+namespace fs = std::filesystem;
+
+namespace cslam {
+
+std::string keyframeFileName(KeyframeId id) {
+    std::ostringstream name;
+    name << std::setw(6) << std::setfill('0') << id << ".yml.gz";
+    return name.str();
+}
+
+void saveKeyframe(const std::string& dir, const Keyframe& kf) {
+    fs::create_directories(dir);
+    const std::string path = (fs::path(dir) / keyframeFileName(kf.id)).string();
+    cv::FileStorage file(path, cv::FileStorage::WRITE);
+    if (!file.isOpened()) throw std::runtime_error("Cannot write " + path);
+    file << "id" << static_cast<int>(kf.id)
+         << "frame_index" << static_cast<int>(kf.frame_index)
+         << "name" << kf.name
+         << "image_path" << kf.image_path
+         << "image_scale" << kf.image_scale
+         << "image_size" << kf.image_size
+         << "K" << cv::Mat(kf.K)
+         << "T_world_cam" << cv::Mat(kf.T_world_cam)
+         << "keypoints" << kf.keypoints
+         << "descriptors" << kf.descriptors;
+}
+
+Keyframe loadKeyframe(const std::string& path) {
+    cv::FileStorage file(path, cv::FileStorage::READ);
+    if (!file.isOpened()) throw std::runtime_error("Cannot read " + path);
+    Keyframe kf;
+    kf.id = static_cast<KeyframeId>(static_cast<int>(file["id"]));
+    kf.frame_index = static_cast<std::size_t>(static_cast<int>(file["frame_index"]));
+    file["name"] >> kf.name;
+    file["image_path"] >> kf.image_path;
+    file["image_scale"] >> kf.image_scale;
+    file["image_size"] >> kf.image_size;
+    cv::Mat K, T;
+    file["K"] >> K;
+    file["T_world_cam"] >> T;
+    kf.K = cv::Matx33d(K);
+    kf.T_world_cam = cv::Matx44d(T);
+    cv::read(file["keypoints"], kf.keypoints);
+    file["descriptors"] >> kf.descriptors;
+    return kf;
+}
+
+std::vector<KeyframePtr> loadKeyframes(const std::string& dir, bool load_images) {
+    std::vector<std::string> paths;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() > 7 && name.compare(name.size() - 7, 7, ".yml.gz") == 0) {
+            paths.push_back(entry.path().string());
+        }
+    }
+    std::sort(paths.begin(), paths.end());  // zero-padded ids: sorted by id
+
+    std::vector<KeyframePtr> keyframes;
+    for (const auto& path : paths) {
+        auto kf = std::make_shared<Keyframe>(loadKeyframe(path));
+        if (load_images) {
+            kf->image = cv::imread(kf->image_path, cv::IMREAD_GRAYSCALE);
+            if (kf->image.empty()) throw std::runtime_error("Cannot read " + kf->image_path);
+            if (kf->image_scale != 1.0) {
+                cv::resize(kf->image, kf->image, cv::Size(), kf->image_scale, kf->image_scale,
+                           cv::INTER_AREA);
+            }
+        }
+        keyframes.push_back(std::move(kf));
+    }
+    return keyframes;
+}
+
+cv::Vec4d rotationToQuaternion(const cv::Matx44d& T) {
+    // Shepperd's method: pick the largest of w, x, y, z for numerical stability.
+    const double r00 = T(0, 0), r11 = T(1, 1), r22 = T(2, 2);
+    const double trace = r00 + r11 + r22;
+    double w, x, y, z;
+    if (trace > 0) {
+        const double s = 2.0 * std::sqrt(1.0 + trace);
+        w = 0.25 * s;
+        x = (T(2, 1) - T(1, 2)) / s;
+        y = (T(0, 2) - T(2, 0)) / s;
+        z = (T(1, 0) - T(0, 1)) / s;
+    } else if (r00 > r11 && r00 > r22) {
+        const double s = 2.0 * std::sqrt(1.0 + r00 - r11 - r22);
+        w = (T(2, 1) - T(1, 2)) / s;
+        x = 0.25 * s;
+        y = (T(0, 1) + T(1, 0)) / s;
+        z = (T(0, 2) + T(2, 0)) / s;
+    } else if (r11 > r22) {
+        const double s = 2.0 * std::sqrt(1.0 + r11 - r00 - r22);
+        w = (T(0, 2) - T(2, 0)) / s;
+        x = (T(0, 1) + T(1, 0)) / s;
+        y = 0.25 * s;
+        z = (T(1, 2) + T(2, 1)) / s;
+    } else {
+        const double s = 2.0 * std::sqrt(1.0 + r22 - r00 - r11);
+        w = (T(1, 0) - T(0, 1)) / s;
+        x = (T(0, 2) + T(2, 0)) / s;
+        y = (T(1, 2) + T(2, 1)) / s;
+        z = 0.25 * s;
+    }
+    if (w < 0) { w = -w; x = -x; y = -y; z = -z; }  // same rotation, w >= 0
+    const double n = std::sqrt(w * w + x * x + y * y + z * z);
+    return {w / n, x / n, y / n, z / n};
+}
+
+TrajectoryWriter::TrajectoryWriter(const std::string& path) : file_(path) {
+    if (!file_) throw std::runtime_error("Cannot write " + path);
+    file_ << "# image_name tx ty tz qw qx qy qz\n" << std::fixed << std::setprecision(6);
+}
+
+void TrajectoryWriter::write(const std::string& name, const cv::Matx44d& T_world_cam) {
+    const cv::Vec4d q = rotationToQuaternion(T_world_cam);
+    file_ << name << ' ' << T_world_cam(0, 3) << ' ' << T_world_cam(1, 3) << ' '
+          << T_world_cam(2, 3) << ' ' << q[0] << ' ' << q[1] << ' ' << q[2] << ' ' << q[3]
+          << '\n';
+    file_.flush();  // keep the file usable if the run is interrupted
+}
+
+}  // namespace cslam

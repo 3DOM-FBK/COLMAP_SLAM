@@ -1,0 +1,83 @@
+// Module 1: visual odometry. Runs colmap-odometry (third_party, C++ version)
+// on an image sequence and publishes every pose and a subset of keyframes.
+//
+// The module knows nothing about threads or the other modules: it reports
+// through callbacks. The caller decides where results go (a Channel to the
+// vloop-detector, files on disk, ...).
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "cslam/types.h"
+
+namespace cslam {
+
+struct OdometryOptions {
+    // Input: dataset_dir/cam0/ (and dataset_dir/cam1/ for stereo), images with
+    // matching file names. Mono when cam1/ is missing or empty.
+    std::string dataset_dir;
+    std::string calibration_file;  // PINHOLE intrinsics per camera
+    std::string rig_file;          // pose of cam1 in the cam0 frame (stereo only)
+
+    // colmap-odometry settings (same meaning as its command-line options).
+    double scale = 1.0;            // image resize factor before ORB
+    std::string pnp = "opencv";    // opencv | poselib
+    int num_features = 2000;       // ORB features per image
+    bool parallel_cameras = true;  // cam0 and cam1 on two threads
+    bool opencv_threads = true;    // OpenCV internal multi-threading
+
+    // Keyframe selection: a new keyframe when the pose moved by at least one
+    // of these since the last keyframe. 0 disables a criterion.
+    double kf_min_translation = 1.0;  // metres (stereo) / odometry units (mono)
+    double kf_min_rotation_deg = 10.0;
+    int kf_max_frame_gap = 10;        // frames
+
+    bool gui = false;   // matches + trajectory windows (OpenCV highgui)
+    int delay_ms = 0;   // GUI: wait between frames (0 = no wait)
+};
+
+// Result of one image.
+struct FrameResult {
+    std::size_t frame_index = 0;
+    std::string name;
+    cv::Matx44d T_world_cam = cv::Matx44d::eye();
+    bool pose_updated = false;  // false = first frame, or tracking failed and the pose was kept
+    std::string status;
+    std::size_t num_points = 0;  // triangulated 3D points
+    int num_inliers = 0;
+    bool is_keyframe = false;
+    KeyframeId keyframe_id = 0;  // valid if is_keyframe
+};
+
+struct OdometryCallbacks {
+    std::function<void(const FrameResult&)> on_frame;  // every image
+    std::function<void(KeyframePtr)> on_keyframe;      // selected keyframes
+};
+
+class OdometryModule {
+public:
+    // Throws std::runtime_error if the inputs are invalid.
+    explicit OdometryModule(const OdometryOptions& options);
+    ~OdometryModule();
+    OdometryModule(const OdometryModule&) = delete;
+    OdometryModule& operator=(const OdometryModule&) = delete;
+
+    // Processes the whole sequence on the calling thread (call it from the main
+    // thread when gui is on). Returns the number of images processed.
+    std::size_t run(const OdometryCallbacks& callbacks);
+
+    // Asks run() to return after the current image. Thread-safe.
+    void stop();
+
+    bool isMono() const;
+    // Per-stage timing table (colmap-odometry --report).
+    void printTimings() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace cslam
