@@ -1,0 +1,205 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\res}{results/MH_01_easy}
+
+\title{COLMAP-SLAM (C++), stereo, on EuRoC Machine Hall 01}
+\author{cslam test report}
+\date{\today}
+
+\begin{document}
+\sloppy  % long file paths
+\maketitle
+
+\section{Summary}
+
+Stereo COLMAP-SLAM (C++) runs on EuRoC MH\_01\_easy. The changes needed for it are support for
+the EuRoC folder layout, and the COLMAP OPENCV camera model (lens distortion) inside
+colmap-odometry. The absolute trajectory error (ATE, $SE(3)$ alignment, computed with evo) is:
+\begin{itemize}
+  \item \textbf{Odometry alone:} RMSE \textbf{2.74\,m} (median 2.07\,m, max 7.61\,m) over 79\,m
+    of path, about 3.5\% of the distance travelled.
+  \item \textbf{Pose graph with loop closures:} RMSE \textbf{0.47\,m} (median 0.23\,m, max
+    1.30\,m), 5.8 times lower. 72 of the 75 loop candidates found by NetVLAD were verified and
+    used.
+\end{itemize}
+Everything runs in real time on the 20\,Hz sequence:
+\begin{itemize}
+  \item Odometry: about 25\,ms per stereo frame, within the 50\,ms budget.
+  \item Loop detection: on the GPU, about 26\,ms per keyframe, done about 50\,ms after the
+    keyframe is published in the worst case.
+  \item Pose graph: 0.6\,ms per update on average.
+\end{itemize}
+
+\section{Setup}
+
+\paragraph{Dataset.}
+EuRoC MAV, sequence \texttt{MH\_01\_easy}: 3682 stereo pairs, 752$\times$480 grayscale,
+20\,Hz, about 182\,s and 80\,m of flight in an industrial hall. The folder passed to the SLAM is
+\path{assets/machine_hall/MH_01_easy/MH_01_easy/mav0}. The C++ code accepts this layout
+(\path{cam0/data/<timestamp>.png}) as well as the \path{cam0/<image>} layout of the CARLA
+data.
+
+\paragraph{Calibration.}
+From \path{mav0/cam0/sensor.yaml} and \path{mav0/cam1/sensor.yaml}, stored in
+\path{c++/calibration/calibration_euroc.yaml} and \path{camera_rig_euroc.yaml}:
+\begin{itemize}
+  \item Camera model: COLMAP \texttt{OPENCV},
+    $[f_x, f_y, c_x, c_y, k_1, k_2, p_1, p_2]$ per camera, with radial-tangential distortion
+    ($k_1 \approx -0.28$).
+  \item How colmap-odometry uses the model (it was extended for this):
+    \begin{itemize}
+      \item Keypoints stay at their raw (distorted) positions.
+      \item Triangulation: the observations are mapped to normalized coordinates through the
+        model (DLT there). The reprojection check projects back with the distortion and
+        compares in pixels with the raw keypoint.
+      \item PnP: PoseLib gets a \texttt{Camera("OPENCV", \ldots)} and the raw keypoints; the
+        OpenCV solver gets the distortion coefficients.
+      \item Mono essential matrix: computed on normalized coordinates.
+      \item Loop verification in cslam uses the same PoseLib camera.
+    \end{itemize}
+    The projection was checked against \texttt{cv::projectPoints} (difference $10^{-13}$\,px).
+  \item Stereo rig: $T_{c_0 c_1} = (T^{B}_{c_0})^{-1}\, T^{B}_{c_1}$ from the two body-to-sensor
+    extrinsics. The baseline is 0.110\,m.
+\end{itemize}
+
+\paragraph{Pipeline.}
+\texttt{colmap\_slam}, stereo, with the three modules running in parallel:
+\begin{itemize}
+  \item colmap-odometry: ORB with 2000 features, PoseLib resection, full resolution (scale 1).
+  \item vloop-detector: NetVLAD on the GPU (CUDA), cosine similarity $\ge 0.45$, the last 30
+    keyframes excluded. Each candidate is verified by resection on the stereo 3D points, with at
+    least 20 inliers.
+  \item GTSAM pose graph with iSAM2: odometry edges between all frames, plus loop edges.
+\end{itemize}
+All other options are the defaults. Keyframe selection: 1\,m, 10$^\circ$, or 10 frames.
+No GNSS is used.
+
+\paragraph{Evaluation.}
+All metrics and plots come from evo~1.28.0, none are implemented here:
+\begin{itemize}
+  \item Ground truth: \texttt{state\_groundtruth\_estimate0} gives the pose of the body (IMU)
+    frame. It is moved to cam0 with $T_{wc_0} = T_{wB}\, T^{B}_{c_0}$, so the ground truth and
+    the estimates describe the same frame.
+  \item Format: both are converted to TUM, with image timestamps in seconds.
+  \item Association: evo matches the poses by timestamp. The ground truth starts about 1\,s
+    after the first image, so 3638 of the 3682 poses are evaluated.
+  \item Metric: ATE is the translation part of the APE, after an $SE(3)$ Umeyama alignment
+    (\verb|evo_ape --align|, no scale correction, since the stereo trajectory is metric).
+  \item Trajectories compared: \emph{odometry} is \texttt{trajectory.txt} (colmap-odometry
+    alone); \emph{pose graph} is \texttt{trajectory\_optimized.txt} (odometry plus loops).
+\end{itemize}
+
+\section{Results}
+
+\begin{table}[H]
+\centering
+\caption{ATE in metres (evo, $SE(3)$ alignment), MH\_01\_easy, stereo.}
+\input{\res/ate_table.tex}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Run statistics (RTX~3050 Laptop GPU). The odometry time covers image loading, ORB
+on both cameras and pose estimation.}
+\input{\res/run_table.tex}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.6\linewidth,page=1]{\res/trajectories.pdf}
+\caption{Top view after alignment: ground truth (cam0, dashed), odometry and pose graph.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.48\linewidth,page=1]{\res/ate_odometry.pdf}\hfill
+\includegraphics[width=0.48\linewidth,page=1]{\res/ate_optimized.pdf}
+\caption{ATE over time: odometry (left) and pose graph (right). Note the different y axes.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.48\linewidth,page=2]{\res/ate_odometry.pdf}\hfill
+\includegraphics[width=0.48\linewidth,page=2]{\res/ate_optimized.pdf}
+\caption{ATE along the trajectory (top view): odometry (left) and pose graph (right).}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.6\linewidth,page=3]{\res/trajectories.pdf}
+\caption{Orientation (roll, pitch, yaw) over time, after alignment.}
+\end{figure}
+
+\section{Discussion}
+
+\paragraph{Odometry drift is mostly rotation.}
+The orientation plot shows two clear drifts:
+\begin{itemize}
+  \item During the first 20\,s the odometry roll is about 10$^\circ$ off. In this phase the
+    drone is on the ground and vibrating before take-off.
+  \item In the second half all three angles drift. By the end, pitch and roll are about
+    25$^\circ$ off and yaw about 40$^\circ$.
+\end{itemize}
+Once aligned, a small rotation error turns into a position error that grows with distance. This
+is why the ATE of the odometry rises from about 1\,m to 7.6\,m in the last 40\,s. The roughly
+2.5\,m error during the first 45\,s is partly an alignment effect: the single $SE(3)$ alignment
+over the whole trajectory spreads the late drift over the whole run.
+
+\paragraph{Loop closures remove most of it.}
+The drone flies over the same part of the hall several times. NetVLAD finds 75 loop candidates
+among the 378 keyframes, and resection verifies 72 of them, all used by the pose graph. The
+optimized trajectory follows the ground truth closely in position and in orientation: median
+error 0.23\,m, worst 1.30\,m.
+
+The verified loops come in four bursts, at $t \approx 33$--47\,s, 125--135\,s, 154--158\,s and
+171--182\,s (same time axis as Figure~2). Between 48 and 124\,s there is no loop at all. The
+pose graph can only spread the odometry drift of that 75\,s stretch between its two ends. This
+is where the largest remaining error is, up to 1.3\,m around $t \approx 120$--125\,s, just
+before the next loops. Where loops are dense, the error stays at about 0.2\,m.
+
+\paragraph{Context.}
+Stereo SLAM systems with local bundle adjustment reach a few centimetres on this sequence (for
+example 0.035\,m for ORB-SLAM2 stereo). colmap-odometry is a frame-to-frame odometry with no
+local bundle adjustment and no IMU, and the pose graph only has relative-pose edges. So the
+main room for improvement is the odometry's rotation accuracy, for example:
+\begin{itemize}
+  \item more features;
+  \item a sliding-window refinement;
+  \item the constant-velocity check, which is currently used for mono only.
+\end{itemize}
+This report covers one run of one sequence. Repeated runs gave identical ATE.
+
+\paragraph{Lens distortion is not the cause of the drift.}
+EuRoC has strong barrel distortion ($k_1 \approx -0.28$). Two ways of handling it were tried,
+with the same calibration:
+\begin{itemize}
+  \item cslam undistorts the keypoints before colmap-odometry, which stays pinhole: odometry
+    RMSE 2.62\,m, pose graph 0.47\,m.
+  \item colmap-odometry uses the OPENCV model in triangulation and PnP (this report): odometry
+    RMSE 2.74\,m, pose graph 0.47\,m.
+\end{itemize}
+Both use the same model. The small difference comes from the outlier thresholds, which are now
+measured in distorted rather than undistorted pixels. So the odometry drift has another cause.
+The candidates are the ones listed under \emph{Context}, together with the vibrating take-off.
+
+\section{Reproducing}
+
+From \texttt{c++/}, with the \texttt{colmap-slam-cpp} image built and \texttt{build/} compiled:
+\begin{verbatim}
+test/run_machine_hall.sh MH_01_easy [extra colmap_slam options]
+\end{verbatim}
+The script runs \texttt{colmap\_slam} in \texttt{colmap-slam-cpp}. It then runs the conversion,
+evo and \texttt{pdflatex} in \texttt{colmap-slam-eval} (\texttt{test/Dockerfile.eval}, built on
+first use). It writes \texttt{test/results/MH\_01\_easy/} and this report,
+\texttt{test/report.pdf}.
+
+\end{document}

@@ -1,0 +1,14 @@
+# Pose of each camera in the cam0 frame, as the C++ colmap-odometry expects it:
+# p_cam0 = R * p_cam1 + t, quaternion [x, y, z, w]. Baseline 0.120 m.
+#
+# The source calibration gives cam1_rig_pose as camera-from-rig (COLMAP, the
+# convention of the top-level calibration/ files):
+#   rotation:    [-5.136777446176334e-05, 0.00017303095426342383, -3.772408402114366e-05, 0.99999998299926696]
+#   translation: [-0.11999863697715492, -0.00023840127653447938, -0.0005198927354121822]
+# Here it is inverted: rotation conjugated, translation = -R^T * t.
+cam0:
+  rotation: [0.0, 0.0, 0.0, 1.0]
+  translation: [0.0, 0.0, 0.0]
+cam1:
+  rotation: [5.136777446176334e-05, -0.00017303095426342383, 3.772408402114366e-05, 0.999999982999267]
+  translation: [0.11999843154593272, 0.0002473994003722475, 0.0005614446124051736]

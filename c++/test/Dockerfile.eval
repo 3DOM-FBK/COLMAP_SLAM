@@ -1,0 +1,14 @@
+# Evaluation image for c++/test: evo (trajectory metrics and plots) and a
+# minimal LaTeX to compile the report. The SLAM itself runs in colmap-slam-cpp.
+#
+#   docker build -t colmap-slam-eval -f test/Dockerfile.eval test/
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        texlive-latex-base texlive-latex-recommended texlive-fonts-recommended lmodern \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir evo==1.28.0
+
+ENV MPLBACKEND=Agg
+WORKDIR /workspace/c++

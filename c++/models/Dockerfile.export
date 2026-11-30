@@ -1,0 +1,11 @@
+# One-off container to export NetVLAD to ONNX (CPU only, not needed at runtime).
+#
+# From inside c++/models/:
+#   docker build -t colmap-slam-export -f Dockerfile.export .
+#   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/models -w /models \
+#       colmap-slam-export python export_netvlad.py
+FROM python:3.12-slim
+
+RUN pip install --no-cache-dir torch==2.5.1 torchvision==0.20.1 \
+        --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir numpy==2.1.3 scipy==1.14.1 onnx==1.17.0 onnxruntime==1.20.1
