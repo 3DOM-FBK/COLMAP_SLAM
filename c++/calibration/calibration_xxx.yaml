@@ -1,0 +1,16 @@
+# Stereo camera, 960x600. COLMAP OPENCV model:
+#   params = [fx, fy, cx, cy, k1, k2, p1, p2] (radial-tangential distortion)
+# The distortion is used by colmap-odometry in triangulation, PnP and the
+# essential matrix.
+cam0:
+  model: OPENCV
+  width: 960
+  height: 600
+  params: [363.87425429895251, 363.46164402946511, 466.92879518479697, 300.45890743064137,
+           0.0024459969233023432, -0.00051659133774055975, -0.00021946205158190335, 7.9600330656388538e-05]
+cam1:
+  model: OPENCV
+  width: 960
+  height: 600
+  params: [363.90551876798753, 363.40753207654836, 466.94750845725889, 300.50250740160129,
+           0.0016958118864881205, -0.00033360372546515298, -0.00043778889478228667, -0.00020553317297641904]

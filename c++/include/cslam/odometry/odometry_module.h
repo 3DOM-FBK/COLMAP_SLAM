@@ -28,12 +28,16 @@ struct OdometryOptions {
     // colmap-odometry settings (same meaning as its command-line options).
     double scale = 1.0;            // image resize factor before feature extraction
     std::string pnp = "opencv";    // opencv | poselib
-    // orb | sift (OpenCV) | aliked | xfeat (learned, ONNX Runtime). All but
+    // orb | sift (OpenCV) | aliked | xfeat | superpoint (learned, ONNX Runtime). All but
     // orb have float descriptors (L2 matching).
     std::string detector = "orb";
     int num_features = 2000;       // features per image
-    std::string models_dir;        // aliked / xfeat ONNX models ("" = colmap-odometry's models/)
-    std::string feature_device = "cuda";  // aliked / xfeat: cuda (CPU fallback) | cpu
+    std::string models_dir;        // learned features: ONNX models ("" = colmap-odometry's models/)
+    std::string feature_device = "cuda";  // learned features: cuda (CPU fallback) | cpu
+    // Verify the stereo (cam0-cam1) and mono (n-2 - n-1) matches with a RANSAC
+    // essential matrix (OpenCV, with the camera model) before triangulation.
+    // Off: triangulation already checks them against the calibrated geometry.
+    bool geometric_check = false;
     bool parallel_cameras = true;  // cam0 and cam1 on two threads
     bool opencv_threads = true;    // OpenCV internal multi-threading
 

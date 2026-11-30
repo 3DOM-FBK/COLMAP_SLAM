@@ -103,14 +103,15 @@ struct OdometryModule::Impl {
         detector1 = mono ? detector0  // unused in mono
                          : co::createDetector(feature_type, options.num_features, models_dir,
                                               options.feature_device);
-        stereo_vo.emplace(calib, solver, timings);
-        mono_vo.emplace(calib.K0, solver, timings, calib.dist0);
+        stereo_vo.emplace(calib, solver, timings, options.geometric_check);
+        mono_vo.emplace(calib.K0, solver, timings, calib.dist0, options.geometric_check);
 
         timings.declare({"frame total", "load + features (all cameras)", "image load + resize (per img)",
                          "feature extraction (per img)", "temporal matching", "PnP RANSAC (opencv)",
                          "PnP RANSAC (poselib)", "essential matrix (mono init)",
                          "stereo matching", "two-view matching (mono)",
-                         "triangulation + filtering", "visualization"});
+                         "geometric verification (essential)", "triangulation + filtering",
+                         "visualization"});
     }
 
     // First image, then whenever the pose moved enough since the last keyframe.
