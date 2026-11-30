@@ -1,18 +1,23 @@
 # COLMAP-SLAM
 
-COLMAP-SLAM combines visual odometry from [colmap-odometry](https://github.com/3DOM-FBK/colmap-odometry), GNSS pose-graph optimization and LiDAR-inertial odometry.
+![COLMAP-SLAM](video.gif)
+
+COLMAP-SLAM is a visual SLAM built on [colmap-odometry](https://github.com/3DOM-FBK/colmap-odometry). It is made of three modules that run in parallel:
+
+- **Odometry:** stereo or mono visual odometry from colmap-odometry. The local features are ORB, SIFT, ALIKED, XFeat or SuperPoint.
+- **Loop detection:** NetVLAD retrieval on the GPU, with geometric verification of each loop.
+- **Pose graph:** GTSAM optimization with odometry, loops and, optionally, GNSS.
 
 ## Repository layout
 
 | Folder | Content |
 |---|---|
-| [`python/`](python/) | Python version: runs colmap-odometry, with optional GNSS pose-graph optimization ([README](python/README.md)) |
-| [`c++/`](c++/) | C++ version (work in progress): odometry, vloop-detector and pose-graph modules ([README](c++/README.md)) |
+| [`c++/`](c++/) | C++ version: the three modules, a GUI and EuRoC tests ([README](c++/README.md)) |
+| [`python/`](python/) | Python version: colmap-odometry with optional GNSS pose-graph optimization ([README](python/README.md)) |
 | `ros/` | ROS version (planned) |
-| [`lidar/`](lidar/) | FAST-LIO LiDAR-inertial odometry on raw Livox Mid-360 data, in Docker ([README](lidar/README.md)) |
 | [`third_party/colmap-odometry/`](third_party/) | colmap-odometry, as a git submodule |
-| [`assets/`](assets/) | Sample CARLA dataset and GNSS file |
-| [`config/`](config/), [`calibration/`](calibration/) | Odometry configs, camera calibrations and camera rigs (CARLA, EuRoC) |
+| [`assets/`](assets/) | Sample datasets |
+| [`config/`](config/), [`calibration/`](calibration/) | Configurations and camera calibrations for the Python version |
 
 ## Cloning the repository
 
@@ -30,42 +35,40 @@ git submodule update --init --recursive
 
 ### Pinned version
 
-The submodule is pinned to the tag **`0.2.0`** of colmap-odometry:
+The submodule is pinned to the tag **`0.2.1`** of colmap-odometry:
 
 | Submodule | Tag | Commit | Date |
 |---|---|---|---|
-| colmap-odometry | [`0.2.0`](https://github.com/3DOM-FBK/colmap-odometry/releases/tag/0.2.0) | [`5a69c59`](https://github.com/3DOM-FBK/colmap-odometry/commit/5a69c59c2119d255b893a72c1a3693fab248fc29) | 2026-11-26 |
+| colmap-odometry | [`0.2.1`](https://github.com/3DOM-FBK/colmap-odometry/releases/tag/0.2.1) | [`bbc664f`](https://github.com/3DOM-FBK/colmap-odometry/commit/bbc664f6e14fbd567e40ba891914cced7282e29e) | 2026-11-30 |
 
 To check that you have the pinned version, run:
 
 ```bash
 git submodule status
-# expected: 5a69c59c2119d255b893a72c1a3693fab248fc29 third_party/colmap-odometry (0.2.0)
+# expected: bbc664f6e14fbd567e40ba891914cced7282e29e third_party/colmap-odometry (0.2.1)
 ```
 
-If the hash is different, or has a `+` in front of it, restore the pinned version with `git submodule update --init --recursive`.
-
-`git submodule update` always checks out this exact commit, so later upstream changes don't affect this repository. Do **not** use `git submodule update --remote` unless you mean to move to a newer, possibly incompatible, version.
+If the hash is different, or has a `+` in front of it, restore the pinned version with `git submodule update --init --recursive`. Do **not** use `git submodule update --remote` unless you mean to move to a newer, possibly incompatible, version.
 
 ### Moving the submodule to another tag
 
-For maintainers: to pin the submodule to another colmap-odometry tag (here `0.2.0`), run:
+For maintainers: to pin the submodule to another colmap-odometry tag (here `0.2.1`), run:
 
 ```bash
 cd third_party/colmap-odometry
 git fetch --tags
-git checkout 0.2.0
+git checkout 0.2.1
 cd ../..
 git add third_party/colmap-odometry
-git commit -m "Pin colmap-odometry to 0.2.0"
+git commit -m "Pin colmap-odometry to 0.2.1"
 ```
 
 Check that everything still works before you push, then update the table above.
 
 ## Getting started
 
-- **Visual odometry (Python):** see [python/README.md](python/README.md) for installation and usage.
-- **LiDAR-inertial odometry:** see [lidar/README.md](lidar/README.md).
+- **C++ (Docker):** see [c++/README.md](c++/README.md) for building, running and testing.
+- **Python:** see [python/README.md](python/README.md) for installation and usage.
 
 ## Reference
 
