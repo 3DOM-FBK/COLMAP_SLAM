@@ -1,0 +1,98 @@
+// Monocular visual odometry with ORB features, for Android.
+//
+// Port of the monocular path of the desktop odometry module (c++/src/odometry):
+//   1. ORB features per frame (OpenCV), keypoints kept raw (distorted) and
+//      mapped to normalized coordinates with the OPENCV camera model.
+//   2. Initialization: essential matrix between a reference frame and a later
+//      frame with enough parallax, pose recovery, triangulation. The baseline
+//      is 1, so the scale is arbitrary (and drifts, as in any mono VO).
+//   3. Tracking: temporal matching (ratio test + mutual check), PnP RANSAC with
+//      PoseLib on the 3D points of the previous frame, then two-view
+//      triangulation of the new matches for the next frame.
+//   4. Constant-velocity check: a pose that is far from the prediction is
+//      replaced by the prediction (and flagged as not updated).
+//   5. Keyframe selection (rotation / translation / frame gap).
+//
+// Poses are T_world_cam (camera-to-world), the world frame being the camera
+// frame of the first reference image.
+#pragma once
+
+#include <array>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <opencv2/core.hpp>
+
+namespace cslam {
+
+struct Calibration {
+    double fx = 0, fy = 0, cx = 0, cy = 0;
+    std::array<double, 4> dist{};  // OPENCV model: k1 k2 p1 p2 (all 0 = pinhole)
+    int width = 0, height = 0;     // of the images the intrinsics refer to
+};
+
+struct OdometryOptions {
+    double scale = 1.0;  // images are resized by this, intrinsics follow
+    // ORB
+    int num_features = 1000;
+    float orb_scale_factor = 1.2f;
+    int orb_levels = 8;
+    int fast_threshold = 7;  // low: synthetic / low-texture scenes give few corners
+    float match_ratio = 0.9f;
+    // initialization
+    int init_min_matches = 30;
+    int init_min_points = 20;
+    int init_max_gap = 30;  // frames before the reference image is replaced
+    double init_ransac_px = 1.0;
+    double init_min_tri_angle_deg = 0.1;  // as init_min_tri_angle in config/config_*.yaml
+    // |t_z| of the unit translation above which initialization is refused. 1 = never:
+    // a car driving straight has |t_z| ~ 1 on every frame, the triangulation angle
+    // check is what rejects a bad baseline.
+    double init_max_forward_motion = 1.0;
+    // tracking
+    double pnp_max_error_px = 2.0;
+    int pnp_min_inliers = 8;  // as abs_pose_min_num_inliers in config/config_*.yaml
+    int max_lost_frames = 5;  // then the map is re-initialized
+    double tri_max_error_px = 2.0;
+    double tri_min_angle_deg = 0.0;  // as filter_min_tri_angle in config/config_*.yaml
+    // constant-velocity check
+    bool motion_check = true;
+    double cv_max_rotation_deg = 10.0;
+    double cv_max_translation = 0.7;  // fraction of the predicted step length
+    // keyframes (translation in map units, arbitrary in mono: 0 = off)
+    double kf_min_translation = 0.0;
+    double kf_min_rotation_deg = 10.0;
+    int kf_max_frame_gap = 10;
+};
+
+struct FrameResult {
+    cv::Matx44d T_world_cam = cv::Matx44d::eye();
+    bool pose_updated = false;  // false: pose only kept or predicted
+    bool initialized = false;
+    bool is_keyframe = false;
+    int num_keypoints = 0;
+    int num_matches = 0;
+    int num_points = 0;   // 2D-3D correspondences given to PnP
+    int num_inliers = 0;  // PnP inliers (or initialization inliers)
+    double time_ms = 0;
+    std::string status;
+};
+
+class MonoOdometry {
+public:
+    MonoOdometry(const Calibration& calibration, const OdometryOptions& options);
+    ~MonoOdometry();
+
+    // `gray` is an 8-bit single channel image of the calibrated size
+    // (calibration.width x height; any size if those are 0, intrinsics are then
+    // used as given). Not thread safe.
+    FrameResult process(const cv::Mat& gray);
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace cslam

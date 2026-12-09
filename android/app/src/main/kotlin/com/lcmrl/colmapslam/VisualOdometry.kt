@@ -1,0 +1,107 @@
+package com.lcmrl.colmapslam
+
+/** OPENCV camera model (fx fy cx cy k1 k2 p1 p2) of the images that are processed. */
+data class Calibration(
+  val fx: Double,
+  val fy: Double,
+  val cx: Double,
+  val cy: Double,
+  val k1: Double = 0.0,
+  val k2: Double = 0.0,
+  val p1: Double = 0.0,
+  val p2: Double = 0.0,
+  val width: Int,
+  val height: Int,
+) {
+  companion object {
+    /** EuRoC MAV cam0 (same as calibration_euroc.yaml). */
+    val EuRoC = Calibration(
+      458.654, 457.296, 367.215, 248.375, -0.283408, 0.073959, 0.000194, 0.000018, 752, 480,
+    )
+  }
+}
+
+data class FrameResult(
+  val poseUpdated: Boolean,
+  val initialized: Boolean,
+  val isKeyframe: Boolean,
+  val numMatches: Int,
+  val numPoints: Int,
+  val numInliers: Int,
+  val timeMs: Double,
+  val numKeypoints: Int,
+  /** T_world_cam (camera to world), row-major 4x4. Arbitrary scale (monocular). */
+  val pose: DoubleArray,
+  val status: String,
+) {
+  val x get() = pose[3]
+  val y get() = pose[7]
+  val z get() = pose[11]
+}
+
+/**
+ * Monocular visual odometry with ORB features (native, OpenCV + PoseLib).
+ * Not thread safe: call from one thread at a time.
+ */
+class VisualOdometry(
+  calibration: Calibration,
+  numFeatures: Int = 1000,
+  /** Images are resized by this factor before processing, intrinsics follow. */
+  scale: Double = 1.0,
+) : AutoCloseable {
+
+  private var handle: Long = nativeCreate(
+    calibration.fx, calibration.fy, calibration.cx, calibration.cy,
+    calibration.k1, calibration.k2, calibration.p1, calibration.p2,
+    calibration.width, calibration.height, numFeatures, scale,
+  )
+
+  /** Processes an image file (any format OpenCV reads), read as grayscale. */
+  fun processFile(path: String): FrameResult = unpack(nativeProcessFile(handle, path))
+
+  /** Processes raw 8-bit grayscale pixels, e.g. the Y plane of a camera frame. */
+  fun processGray(pixels: ByteArray, width: Int, height: Int, rowStride: Int = width): FrameResult =
+    unpack(nativeProcessGray(handle, pixels, width, height, rowStride))
+
+  fun reset() = nativeReset(handle)
+
+  override fun close() {
+    if (handle != 0L) {
+      nativeDestroy(handle)
+      handle = 0L
+    }
+  }
+
+  private fun unpack(v: DoubleArray): FrameResult = FrameResult(
+    poseUpdated = v[0] != 0.0,
+    initialized = v[1] != 0.0,
+    isKeyframe = v[2] != 0.0,
+    numMatches = v[3].toInt(),
+    numPoints = v[4].toInt(),
+    numInliers = v[5].toInt(),
+    timeMs = v[6],
+    numKeypoints = v[7].toInt(),
+    pose = v.copyOfRange(8, 24),
+    status = nativeLastStatus(handle),
+  )
+
+  private external fun nativeCreate(
+    fx: Double, fy: Double, cx: Double, cy: Double,
+    k1: Double, k2: Double, p1: Double, p2: Double,
+    width: Int, height: Int, numFeatures: Int, scale: Double,
+  ): Long
+
+  private external fun nativeDestroy(handle: Long)
+  private external fun nativeReset(handle: Long)
+  private external fun nativeProcessFile(handle: Long, path: String): DoubleArray
+  private external fun nativeProcessGray(
+    handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int,
+  ): DoubleArray
+  private external fun nativeLastStatus(handle: Long): String
+
+  companion object {
+    init {
+      System.loadLibrary("cslam_vo")
+    }
+  }
+}

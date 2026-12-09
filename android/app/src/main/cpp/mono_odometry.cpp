@@ -1,0 +1,430 @@
+#include "mono_odometry.h"
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <stdexcept>
+
+#include <PoseLib/poselib.h>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/features2d.hpp>
+#include <opencv2/imgproc.hpp>
+
+namespace cslam {
+
+namespace {
+
+constexpr double kRad2Deg = 180.0 / CV_PI;
+
+double rotationAngleDeg(const cv::Matx44d& T) {
+    const double c = std::clamp((T(0, 0) + T(1, 1) + T(2, 2) - 1.0) / 2.0, -1.0, 1.0);
+    return std::acos(c) * kRad2Deg;
+}
+
+double translationNorm(const cv::Matx44d& T) {
+    return std::sqrt(T(0, 3) * T(0, 3) + T(1, 3) * T(1, 3) + T(2, 3) * T(2, 3));
+}
+
+cv::Matx44d makePose(const cv::Mat& R, const cv::Mat& t) {
+    cv::Matx44d T = cv::Matx44d::eye();
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) T(i, j) = R.at<double>(i, j);
+        T(i, 3) = t.at<double>(i);
+    }
+    return T;
+}
+
+// Pose of a frame, kept as world -> camera: x_cam = R * X_world + t.
+struct Frame {
+    std::vector<cv::KeyPoint> kp;  // raw (distorted) pixels, resized image
+    cv::Mat desc;
+    std::vector<cv::Point2f> norm;  // undistorted, normalized image coordinates
+    std::vector<cv::Point3d> pt3d;  // world frame, valid where has3d
+    std::vector<char> has3d;
+    cv::Matx44d T_cw = cv::Matx44d::eye();
+};
+
+}  // namespace
+
+struct MonoOdometry::Impl {
+    Impl(const Calibration& c, const OdometryOptions& o) : calib(c), opt(o) {
+        if (opt.scale <= 0.0) throw std::invalid_argument("scale must be > 0");
+        if (opt.num_features <= 0) throw std::invalid_argument("num_features must be > 0");
+        // Intrinsics of the (resized) images the frames are processed at.
+        calib.fx *= opt.scale;
+        calib.fy *= opt.scale;
+        calib.cx *= opt.scale;
+        calib.cy *= opt.scale;
+        calib.width = static_cast<int>(std::lround(calib.width * opt.scale));
+        calib.height = static_cast<int>(std::lround(calib.height * opt.scale));
+        focal = 0.5 * (calib.fx + calib.fy);
+        K = (cv::Mat_<double>(3, 3) << calib.fx, 0, calib.cx, 0, calib.fy, calib.cy, 0, 0, 1);
+        distCoeffs = (cv::Mat_<double>(1, 4) << calib.dist[0], calib.dist[1], calib.dist[2],
+                      calib.dist[3]);
+        orb = cv::ORB::create(opt.num_features, opt.orb_scale_factor, opt.orb_levels, 31, 0, 2,
+                              cv::ORB::HARRIS_SCORE, 31, opt.fast_threshold);
+        matcher = cv::BFMatcher::create(cv::NORM_HAMMING, false);
+    }
+
+    // ------------------------------------------------------------ features --
+    Frame extract(const cv::Mat& gray) {
+        cv::Mat img = gray;
+        if (opt.scale != 1.0) cv::resize(gray, img, cv::Size(), opt.scale, opt.scale, cv::INTER_AREA);
+        Frame f;
+        orb->detectAndCompute(img, cv::noArray(), f.kp, f.desc);
+        const std::size_t n = f.kp.size();
+        f.has3d.assign(n, 0);
+        f.pt3d.resize(n);
+        if (n > 0) {
+            std::vector<cv::Point2f> raw(n);
+            for (std::size_t i = 0; i < n; ++i) raw[i] = f.kp[i].pt;
+            cv::undistortPoints(raw, f.norm, K, distCoeffs);
+        }
+        return f;
+    }
+
+    // Ratio test a -> b, kept only if b -> a agrees (mutual nearest neighbour).
+    // DMatch: queryIdx in a, trainIdx in b.
+    std::vector<cv::DMatch> match(const Frame& a, const Frame& b) const {
+        std::vector<cv::DMatch> out;
+        if (a.desc.rows < 2 || b.desc.rows < 2) return out;
+        std::vector<std::vector<cv::DMatch>> ab, ba;
+        matcher->knnMatch(a.desc, b.desc, ab, 2);
+        matcher->knnMatch(b.desc, a.desc, ba, 1);
+        out.reserve(ab.size());
+        for (const auto& m : ab) {
+            if (m.size() < 2 || m[0].distance >= opt.match_ratio * m[1].distance) continue;
+            const auto& back = ba[m[0].trainIdx];
+            if (back.empty() || back[0].trainIdx != m[0].queryIdx) continue;
+            out.push_back(m[0]);
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------- triangulation --
+    // Linear (DLT) triangulation of the matches `sel` of (a, b), a and b with
+    // their T_cw set. Writes the points that pass the cheirality, reprojection
+    // and angle checks into b. Returns how many.
+    int triangulate(const Frame& a, Frame& b, const std::vector<cv::DMatch>& matches,
+                    const std::vector<int>& sel, double min_angle_deg) const {
+        const cv::Matx33d Ra = a.T_cw.get_minor<3, 3>(0, 0), Rb = b.T_cw.get_minor<3, 3>(0, 0);
+        const cv::Vec3d ta(a.T_cw(0, 3), a.T_cw(1, 3), a.T_cw(2, 3));
+        const cv::Vec3d tb(b.T_cw(0, 3), b.T_cw(1, 3), b.T_cw(2, 3));
+        const cv::Vec3d Ca = -(Ra.t() * ta), Cb = -(Rb.t() * tb);
+        const double thr = opt.tri_max_error_px / focal;
+        const double cos_max = std::cos(min_angle_deg / kRad2Deg);
+
+        int count = 0;
+        for (int i : sel) {
+            const cv::DMatch& m = matches[i];
+            const cv::Point2f& xa = a.norm[m.queryIdx];
+            const cv::Point2f& xb = b.norm[m.trainIdx];
+            // Rows: u * P3 - P1, v * P3 - P2 for each view (P = [R | t], K = I).
+            cv::Matx44d A;
+            for (int j = 0; j < 4; ++j) {
+                A(0, j) = xa.x * a.T_cw(2, j) - a.T_cw(0, j);
+                A(1, j) = xa.y * a.T_cw(2, j) - a.T_cw(1, j);
+                A(2, j) = xb.x * b.T_cw(2, j) - b.T_cw(0, j);
+                A(3, j) = xb.y * b.T_cw(2, j) - b.T_cw(1, j);
+            }
+            cv::Mat w, u, vt;
+            cv::SVD::compute(cv::Mat(A), w, u, vt);
+            const double* h = vt.ptr<double>(3);
+            if (std::abs(h[3]) < 1e-12) continue;
+            const cv::Vec3d X(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+
+            const cv::Vec3d pa = Ra * X + ta, pb = Rb * X + tb;
+            if (pa[2] <= 1e-9 || pb[2] <= 1e-9) continue;
+            if (std::hypot(pa[0] / pa[2] - xa.x, pa[1] / pa[2] - xa.y) > thr) continue;
+            if (std::hypot(pb[0] / pb[2] - xb.x, pb[1] / pb[2] - xb.y) > thr) continue;
+            const cv::Vec3d ra = X - Ca, rb = X - Cb;
+            const double cosang = ra.dot(rb) / (cv::norm(ra) * cv::norm(rb) + 1e-18);
+            if (cosang > cos_max) continue;  // angle too small
+
+            b.pt3d[m.trainIdx] = cv::Point3d(X[0], X[1], X[2]);
+            b.has3d[m.trainIdx] = 1;
+            ++count;
+        }
+        return count;
+    }
+
+    // ------------------------------------------------------ initialization --
+    // `ref` has the pose of the map frame it starts from (identity at first,
+    // the last known pose after a loss, so the world frame is kept).
+    bool initialize(Frame& cur, FrameResult& r) {
+        const Frame& ref = *ref_frame;
+        const std::vector<cv::DMatch> ms = match(ref, cur);
+        r.num_matches = static_cast<int>(ms.size());
+        if (r.num_matches < opt.init_min_matches) {
+            r.status = "init: too few matches";
+            return false;
+        }
+        std::vector<cv::Point2f> pa, pb;
+        pa.reserve(ms.size());
+        pb.reserve(ms.size());
+        for (const auto& m : ms) {
+            pa.push_back(ref.norm[m.queryIdx]);
+            pb.push_back(cur.norm[m.trainIdx]);
+        }
+        cv::Mat mask;
+        const cv::Mat E = cv::findEssentialMat(pa, pb, 1.0, cv::Point2d(0, 0), cv::RANSAC, 0.999,
+                                               opt.init_ransac_px / focal, mask);
+        if (E.empty() || E.rows != 3) {
+            r.status = "init: essential matrix failed";
+            return false;
+        }
+        cv::Mat R, t;
+        const int n = cv::recoverPose(E, pa, pb, R, t, 1.0, cv::Point2d(0, 0), mask);
+        if (n < opt.init_min_points) {
+            r.status = "init: pose recovery failed";
+            return false;
+        }
+        if (std::abs(t.at<double>(2)) > opt.init_max_forward_motion) {
+            r.status = "init: forward motion, no parallax";
+            return false;
+        }
+        cur.T_cw = makePose(R, t) * ref.T_cw;  // unit baseline
+
+        std::vector<int> sel;
+        for (std::size_t i = 0; i < ms.size(); ++i) {
+            if (mask.at<uchar>(static_cast<int>(i))) sel.push_back(static_cast<int>(i));
+        }
+        const int count = triangulate(ref, cur, ms, sel, opt.init_min_tri_angle_deg);
+        if (count < opt.init_min_points) {
+            r.status = "init: not enough parallax";
+            return false;
+        }
+        r.num_inliers = count;
+        return true;
+    }
+
+    // ------------------------------------------------------------ tracking --
+    struct PnPResult {
+        bool ok = false;
+        cv::Matx44d T_cw = cv::Matx44d::eye();
+        std::vector<char> inlier;  // per match
+        int num_points = 0, num_inliers = 0;
+    };
+
+    PnPResult trackPnP(const Frame& prev, const Frame& cur,
+                       const std::vector<cv::DMatch>& ms) const {
+        PnPResult res;
+        res.inlier.assign(ms.size(), 0);
+        std::vector<poselib::Point2D> p2;
+        std::vector<poselib::Point3D> p3;
+        std::vector<int> index;  // into ms
+        for (std::size_t i = 0; i < ms.size(); ++i) {
+            if (!prev.has3d[ms[i].queryIdx]) continue;
+            const cv::Point2f& p = cur.kp[ms[i].trainIdx].pt;
+            const cv::Point3d& X = prev.pt3d[ms[i].queryIdx];
+            p2.emplace_back(p.x, p.y);
+            p3.emplace_back(X.x, X.y, X.z);
+            index.push_back(static_cast<int>(i));
+        }
+        res.num_points = static_cast<int>(p2.size());
+        if (res.num_points < opt.pnp_min_inliers) return res;
+
+        const poselib::Camera camera(
+            "OPENCV",
+            {calib.fx, calib.fy, calib.cx, calib.cy, calib.dist[0], calib.dist[1], calib.dist[2],
+             calib.dist[3]},
+            calib.width, calib.height);
+        poselib::RansacOptions ransac;
+        ransac.max_reproj_error = opt.pnp_max_error_px;
+        poselib::BundleOptions bundle;
+        poselib::CameraPose pose;
+        std::vector<char> inliers;
+        const poselib::RansacStats stats =
+            poselib::estimate_absolute_pose(p2, p3, camera, ransac, bundle, &pose, &inliers);
+        if (static_cast<int>(stats.num_inliers) < opt.pnp_min_inliers) return res;
+
+        const Eigen::Matrix3d R = pose.R();
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) res.T_cw(i, j) = R(i, j);
+            res.T_cw(i, 3) = pose.t(i);
+        }
+        for (std::size_t k = 0; k < index.size(); ++k) res.inlier[index[k]] = inliers[k];
+        res.num_inliers = static_cast<int>(stats.num_inliers);
+        res.ok = true;
+        return res;
+    }
+
+    // Constant velocity: replaces cur.T_cw by the prediction when the PnP pose
+    // is too far from it. Always updates the pose history.
+    void applyMotionModel(Frame& cur, FrameResult& r) {
+        cv::Matx44d T_wc = cur.T_cw.inv();
+        if (opt.motion_check && pose_n1 && pose_n2) {
+            const cv::Matx44d velocity = pose_n2->inv() * *pose_n1;  // n-2 -> n-1
+            const cv::Matx44d predicted = *pose_n1 * velocity;
+            const double step = translationNorm(velocity);
+            const cv::Matx44d diff = predicted.inv() * T_wc;
+            const double rotation = rotationAngleDeg(diff);
+            const double translation = translationNorm(diff) / std::max(step, 1e-12);
+            std::string reason;
+            if (rotation > opt.cv_max_rotation_deg) {
+                reason = "rotation off by " + std::to_string(static_cast<int>(rotation)) + " deg";
+            } else if (translation > opt.cv_max_translation) {
+                reason = "position off by " + std::to_string(translation).substr(0, 4) + " steps";
+            }
+            if (!reason.empty()) {
+                T_wc = predicted;
+                cur.T_cw = predicted.inv();
+                r.pose_updated = false;  // a guess, never a keyframe
+                r.status = "constant velocity (" + reason + ")";
+            }
+        }
+        pose_n2 = pose_n1;
+        pose_n1 = T_wc;
+    }
+
+    bool isKeyframe(const FrameResult& r) const {
+        if (!initialized) return false;
+        if (!last_kf_pose) return true;
+        if (!r.pose_updated) return false;
+        const cv::Matx44d T_kf_curr = last_kf_pose->inv() * r.T_world_cam;
+        return (opt.kf_min_translation > 0 && translationNorm(T_kf_curr) >= opt.kf_min_translation) ||
+               (opt.kf_min_rotation_deg > 0 &&
+                rotationAngleDeg(T_kf_curr) >= opt.kf_min_rotation_deg) ||
+               (opt.kf_max_frame_gap > 0 && frames_since_kf >= opt.kf_max_frame_gap);
+    }
+
+    void startReference(Frame&& f) {
+        f.T_cw = last_T_cw;
+        ref_frame = std::make_unique<Frame>(std::move(f));
+        ref_age = 0;
+    }
+
+    FrameResult process(const cv::Mat& gray) {
+        const int64 t0 = cv::getTickCount();
+        FrameResult r;
+        if (gray.empty() || gray.type() != CV_8UC1) {
+            r.status = "invalid image (need 8-bit grayscale)";
+            r.T_world_cam = last_T_cw.inv();
+            return r;
+        }
+        Frame cur = extract(gray);
+        r.num_keypoints = static_cast<int>(cur.kp.size());
+
+        if (!initialized) {
+            if (!ref_frame) {
+                r.status = "reference image set";
+                startReference(std::move(cur));
+            } else {
+                ++ref_age;
+                if (initialize(cur, r)) {
+                    r.pose_updated = true;
+                    r.status = "initialized";
+                    last_T_cw = cur.T_cw;
+                    pose_n1 = pose_n2 = std::nullopt;
+                    pose_n1 = cur.T_cw.inv();
+                    prev_frame = std::make_unique<Frame>(std::move(cur));
+                    ref_frame.reset();
+                    initialized = true;
+                    lost_frames = 0;
+                } else if (ref_age >= opt.init_max_gap || r.num_matches < opt.init_min_matches) {
+                    // The reference is too old, or too little of it is still visible.
+                    startReference(std::move(cur));
+                }
+            }
+        } else {
+            track(cur, r);
+        }
+
+        r.initialized = initialized;
+        r.T_world_cam = last_T_cw.inv();
+        ++frames_since_kf;
+        if (isKeyframe(r)) {
+            r.is_keyframe = true;
+            last_kf_pose = r.T_world_cam;
+            frames_since_kf = 0;
+        }
+        r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
+        return r;
+    }
+
+    void track(Frame& cur, FrameResult& r) {
+        const Frame& prev = *prev_frame;
+        const std::vector<cv::DMatch> ms = match(prev, cur);
+        r.num_matches = static_cast<int>(ms.size());
+        const PnPResult pnp = trackPnP(prev, cur, ms);
+        r.num_points = pnp.num_points;
+
+        if (!pnp.ok) {
+            // Keep the last pose, and try again against the same previous frame.
+            r.status = "tracking lost";
+            r.pose_updated = false;
+            if (++lost_frames >= opt.max_lost_frames) {
+                // Start a new map from the last known pose (new arbitrary scale).
+                initialized = false;
+                prev_frame.reset();
+                pose_n1 = pose_n2 = std::nullopt;
+                last_kf_pose = std::nullopt;
+                startReference(std::move(cur));
+                r.status = "tracking lost, re-initializing";
+            }
+            return;
+        }
+
+        lost_frames = 0;
+        cur.T_cw = pnp.T_cw;
+        r.pose_updated = true;
+        r.num_inliers = pnp.num_inliers;
+        r.status = "tracking";
+        applyMotionModel(cur, r);
+
+        // Points for the next frame: PnP inliers keep their 3D point (consistent
+        // scale), everything else is triangulated from (prev, cur).
+        std::vector<int> fresh;
+        for (std::size_t i = 0; i < ms.size(); ++i) {
+            const int q = ms[i].queryIdx, t = ms[i].trainIdx;
+            if (pnp.inlier[i] && prev.has3d[q]) {
+                cur.pt3d[t] = prev.pt3d[q];
+                cur.has3d[t] = 1;
+            } else {
+                fresh.push_back(static_cast<int>(i));
+            }
+        }
+        triangulate(prev, cur, ms, fresh, opt.tri_min_angle_deg);
+
+        last_T_cw = cur.T_cw;
+        prev_frame = std::make_unique<Frame>(std::move(cur));
+    }
+
+    void reset() {
+        initialized = false;
+        ref_frame.reset();
+        prev_frame.reset();
+        last_T_cw = cv::Matx44d::eye();
+        pose_n1 = pose_n2 = last_kf_pose = std::nullopt;
+        frames_since_kf = 0;
+        lost_frames = 0;
+    }
+
+    Calibration calib;
+    OdometryOptions opt;
+    double focal = 1.0;
+    cv::Mat K, distCoeffs;
+    cv::Ptr<cv::ORB> orb;
+    cv::Ptr<cv::BFMatcher> matcher;
+
+    bool initialized = false;
+    std::unique_ptr<Frame> ref_frame;   // before initialization
+    std::unique_ptr<Frame> prev_frame;  // last tracked frame, with 3D points
+    int ref_age = 0;
+    cv::Matx44d last_T_cw = cv::Matx44d::eye();
+    std::optional<cv::Matx44d> pose_n1, pose_n2;  // T_world_cam of frames n-1, n-2
+    std::optional<cv::Matx44d> last_kf_pose;
+    int frames_since_kf = 0;
+    int lost_frames = 0;
+};
+
+MonoOdometry::MonoOdometry(const Calibration& calibration, const OdometryOptions& options)
+    : impl_(std::make_unique<Impl>(calibration, options)) {}
+
+MonoOdometry::~MonoOdometry() = default;
+
+FrameResult MonoOdometry::process(const cv::Mat& gray) { return impl_->process(gray); }
+
+void MonoOdometry::reset() { impl_->reset(); }
+
+}  // namespace cslam
