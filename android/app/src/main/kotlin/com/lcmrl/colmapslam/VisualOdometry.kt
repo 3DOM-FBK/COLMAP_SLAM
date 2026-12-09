@@ -40,6 +40,18 @@ data class FrameResult(
   val medianDisplacementPx: Double,
   /** Matches with the last keyframe that passed the essential-matrix check. */
   val numVerified: Int,
+  /** Focal length in use, in pixels of the processed image (fx = fy). */
+  val focalPx: Double,
+  /**
+   * The bundle adjustment of the first keyframes just replaced the focal length (principal
+   * point at the image centre, no distortion) and the odometry restarted: the trajectory
+   * starts again from the identity. [baRmseBefore] and [baRmseAfter] are the reprojection
+   * RMSE (px) of the adjustment, [baNumPoints] the tie points it used.
+   */
+  val calibrationUpdated: Boolean,
+  val baRmseBefore: Double,
+  val baRmseAfter: Double,
+  val baNumPoints: Int,
   /** T_world_cam (camera to world), row-major 4x4. Arbitrary scale (monocular). */
   val pose: DoubleArray,
   val status: String,
@@ -97,6 +109,11 @@ class VisualOdometry(
     numKeypoints = v[7].toInt(),
     medianDisplacementPx = v[8],
     numVerified = v[9].toInt(),
+    focalPx = v[26],
+    calibrationUpdated = v[27] != 0.0,
+    baRmseBefore = v[28],
+    baRmseAfter = v[29],
+    baNumPoints = v[30].toInt(),
     pose = v.copyOfRange(10, 26),
     status = nativeLastStatus(handle),
     preview = if (withPreview) readPreview() else null,

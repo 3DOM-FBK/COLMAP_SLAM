@@ -88,7 +88,8 @@ private fun loadCalibration(dir: File, imageWidth: Int, imageHeight: Int): Calib
 
 private fun frameInfo(prefix: String, r: FrameResult) =
   "$prefix  ${"%.0f".format(r.timeMs)} ms  kp ${r.numKeypoints}  " +
-    "verified ${r.numVerified}  median ${"%.1f".format(r.medianDisplacementPx)} px  " +
+    "f ${"%.0f".format(r.focalPx)}  verified ${r.numVerified}  " +
+    "median ${"%.1f".format(r.medianDisplacementPx)} px  " +
     "inliers ${r.numInliers}  ${r.status}" +
     if (r.isKeyframe) "  [KF]" else ""
 
@@ -96,13 +97,29 @@ private fun frameInfo(prefix: String, r: FrameResult) =
 private fun OdometryScreen(datasetDir: File) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val trajectory = remember { mutableStateListOf<Offset>() } // (x, z): top view
+  val trajectory = remember { mutableStateListOf<TrackPoint>() }
+  var plane by remember { mutableStateOf(Plane.XZ) }
   var running by remember { mutableStateOf(false) }
   var stopAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   var status by remember { mutableStateOf("Choose Run simulator or Run (camera)") }
   var info by remember { mutableStateOf("") }
   // Camera stream with the keypoint displacement vectors and the keyframe light.
   var preview by remember { mutableStateOf<ImageBitmap?>(null) }
+
+  // Main thread. After the focal-length self-calibration the odometry restarts from the
+  // identity, so the trajectory drawn so far is dropped.
+  fun onFrameResult(prefix: String, r: FrameResult) {
+    if (r.calibrationUpdated) {
+      trajectory.clear()
+      status = "Self-calibration (bundle adjustment, ${r.baNumPoints} tie points): " +
+        "f = ${"%.1f".format(r.focalPx)} px, reprojection RMSE " +
+        "${"%.2f".format(r.baRmseBefore)} -> ${"%.2f".format(r.baRmseAfter)} px. " +
+        "Trajectory restarted."
+    }
+    if (r.initialized && r.isKeyframe) trajectory.add(r.toTrackPoint())
+    info = frameInfo(prefix, r)
+    r.preview?.let { preview = it.asImageBitmap() }
+  }
 
   fun finish(message: String) {
     running = false
@@ -121,9 +138,7 @@ private fun OdometryScreen(datasetDir: File) {
           onStatus = { s -> withContext(Dispatchers.Main) { status = s } },
           onFrame = { i, n, r ->
             withContext(Dispatchers.Main) {
-              if (r.initialized && r.isKeyframe) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
-              info = frameInfo("frame $i/$n", r)
-              r.preview?.let { preview = it.asImageBitmap() }
+              onFrameResult("frame $i/$n", r)
             }
           },
         )
@@ -151,9 +166,7 @@ private fun OdometryScreen(datasetDir: File) {
           context, camera, calibration.calibration,
           onResult = { i, r ->
             scope.launch(Dispatchers.Main) {
-              if (r.initialized && r.isKeyframe) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
-              info = frameInfo("frame $i", r)
-              r.preview?.let { preview = it.asImageBitmap() }
+              onFrameResult("frame $i", r)
             }
           },
           onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
@@ -197,7 +210,11 @@ private fun OdometryScreen(datasetDir: File) {
       Button(enabled = running, onClick = { stopAction?.invoke() }) { Text("Stop") }
     }
     Box(Modifier.fillMaxWidth().weight(1f)) {
-      TrajectoryView(trajectory, Modifier.fillMaxSize())
+      TrajectoryView(trajectory, plane, Modifier.fillMaxSize())
+      Column(Modifier.align(Alignment.TopStart)) {
+        Button(onClick = { plane = plane.next() }) { Text("View: ${plane.name}") }
+        Text(plane.description, style = MaterialTheme.typography.labelSmall)
+      }
       preview?.let {
         Image(
           bitmap = it,
@@ -239,10 +256,31 @@ private suspend fun runSequence(
   }
 }
 
+/** Camera position in the world frame (first camera frame, OpenCV axes: X right, Y down, Z forward). */
+private data class TrackPoint(val x: Float, val y: Float, val z: Float)
+
+private fun FrameResult.toTrackPoint() = TrackPoint(x.toFloat(), y.toFloat(), z.toFloat())
+
+/** Plane of the 2D trajectory view: first axis horizontal, second axis vertical (up). */
+private enum class Plane(val description: String) {
+  XZ("horizontal X (right), vertical Z (forward)"),
+  XY("horizontal X (right), vertical -Y (up)"),
+  YZ("horizontal Y (down), vertical Z (forward)");
+
+  fun next() = entries[(ordinal + 1) % entries.size]
+
+  fun project(p: TrackPoint) = when (this) {
+    XZ -> Offset(p.x, p.z)
+    XY -> Offset(p.x, -p.y)
+    YZ -> Offset(p.y, p.z)
+  }
+}
+
 @Composable
-private fun TrajectoryView(points: List<Offset>, modifier: Modifier) {
+private fun TrajectoryView(trackPoints: List<TrackPoint>, plane: Plane, modifier: Modifier) {
   Canvas(modifier) {
-    if (points.size < 2) return@Canvas
+    if (trackPoints.size < 2) return@Canvas
+    val points = trackPoints.map { plane.project(it) }
     val minX = points.minOf { it.x }
     val maxX = points.maxOf { it.x }
     val minY = points.minOf { it.y }

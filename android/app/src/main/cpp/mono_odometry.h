@@ -16,6 +16,12 @@
 //      the median length of the keypoint displacement vectors of the verified
 //      matches decides: >= kf_min_median_px (10 px) makes the frame a keyframe.
 //      Only keyframes go through steps 2-4, the other frames keep the last pose.
+//   6. Focal length self-calibration: the first calib_num_keyframes tracked
+//      keyframes, with their 3D tie points and 2D observations, go through a
+//      bundle adjustment (Ceres, see focal_calibration.h) that refines the poses,
+//      the points and one focal length (principal point fixed at the image
+//      centre, no distortion). The estimated focal length is then used to restart
+//      the odometry: the trajectory is reset and the initialization starts again.
 //
 // Poses are T_world_cam (camera-to-world), the world frame being the camera
 // frame of the first reference image.
@@ -65,6 +71,9 @@ struct OdometryOptions {
     bool motion_check = true;
     double cv_max_rotation_deg = 10.0;
     double cv_max_translation = 0.7;  // fraction of the predicted step length
+    // focal length self-calibration by bundle adjustment
+    bool self_calibrate = true;
+    int calib_num_keyframes = 10;  // keyframes used (the initialization pair counts as 2)
     // keyframe gate
     double kf_min_median_px = 10.0;  // median verified keypoint displacement (processed image px)
     int kf_min_matches = 8;          // fewer matches with the last keyframe: overlap lost -> keyframe
@@ -89,6 +98,14 @@ struct FrameResult {
     int num_verified = 0;
     int image_width = 0, image_height = 0;
     std::vector<std::pair<cv::Point2f, cv::Point2f>> vectors;
+
+    // Focal length in use (processed-image pixels). When calibration_updated is
+    // true the bundle adjustment of this frame replaced it, the odometry was
+    // restarted (T_world_cam is the identity again) and the ba_* fields describe it.
+    double focal_px = 0;
+    bool calibration_updated = false;
+    double ba_rmse_before = 0, ba_rmse_after = 0;  // reprojection RMSE (px)
+    int ba_num_points = 0;
 };
 
 class MonoOdometry {

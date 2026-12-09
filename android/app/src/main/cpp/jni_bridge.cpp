@@ -5,6 +5,8 @@
 //   [3] matches  [4] points (PnP)  [5] inliers  [6] time ms  [7] keypoints
 //   [8] median keypoint displacement (px)  [9] verified matches of the keyframe gate
 //   [10..25] T_world_cam, row-major 4x4
+//   [26] focal_px  [27] calibration_updated  [28] BA RMSE before  [29] BA RMSE after
+//   [30] BA tie points
 #include <jni.h>
 
 #include <android/log.h>
@@ -16,7 +18,7 @@
 namespace {
 
 constexpr const char* kTag = "ColmapSlamVO";
-constexpr int kResultSize = 26;
+constexpr int kResultSize = 31;
 
 struct Handle {
     cslam::MonoOdometry vo;
@@ -47,6 +49,11 @@ jdoubleArray pack(JNIEnv* env, Handle& h, const cslam::FrameResult& r) {
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) v[10 + 4 * i + j] = r.T_world_cam(i, j);
     }
+    v[26] = r.focal_px;
+    v[27] = r.calibration_updated ? 1.0 : 0.0;
+    v[28] = r.ba_rmse_before;
+    v[29] = r.ba_rmse_after;
+    v[30] = static_cast<double>(r.ba_num_points);
     h.last_status = r.status;
     __android_log_print(ANDROID_LOG_INFO, kTag,
                         "kp=%d matches=%d verified=%d median=%.1fpx points=%d inliers=%d "

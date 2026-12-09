@@ -1,5 +1,7 @@
 #include "mono_odometry.h"
 
+#include "focal_calibration.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -42,6 +44,10 @@ struct Frame {
     std::vector<cv::Point2f> norm;  // undistorted, normalized image coordinates
     std::vector<cv::Point3d> pt3d;  // world frame, valid where has3d
     std::vector<char> has3d;
+    // Self-calibration: id of the tie point of each keypoint (-1: none), and the index of
+    // this frame in the bundle adjustment window (-1: not in it).
+    std::vector<int> pt_id;
+    int slot = -1;
     cv::Matx44d T_cw = cv::Matx44d::eye();
 };
 
@@ -65,6 +71,7 @@ struct MonoOdometry::Impl {
         orb = cv::ORB::create(opt.num_features, opt.orb_scale_factor, opt.orb_levels, 31, 0, 2,
                               cv::ORB::HARRIS_SCORE, 31, opt.fast_threshold);
         matcher = cv::BFMatcher::create(cv::NORM_HAMMING, false);
+        ba_recording = opt.self_calibrate;
     }
 
     // ------------------------------------------------------------ features --
@@ -76,6 +83,7 @@ struct MonoOdometry::Impl {
         const std::size_t n = f.kp.size();
         f.has3d.assign(n, 0);
         f.pt3d.resize(n);
+        f.pt_id.assign(n, -1);
         if (n > 0) {
             std::vector<cv::Point2f> raw(n);
             for (std::size_t i = 0; i < n; ++i) raw[i] = f.kp[i].pt;
@@ -105,9 +113,11 @@ struct MonoOdometry::Impl {
     // ------------------------------------------------------- triangulation --
     // Linear (DLT) triangulation of the matches `sel` of (a, b), a and b with
     // their T_cw set. Writes the points that pass the cheirality, reprojection
-    // and angle checks into b. Returns how many.
+    // and angle checks into b. Returns how many. While the self-calibration window
+    // is being recorded, every new point gets an id and its observations in the frames
+    // of the window are stored.
     int triangulate(const Frame& a, Frame& b, const std::vector<cv::DMatch>& matches,
-                    const std::vector<int>& sel, double min_angle_deg) const {
+                    const std::vector<int>& sel, double min_angle_deg) {
         const cv::Matx33d Ra = a.T_cw.get_minor<3, 3>(0, 0), Rb = b.T_cw.get_minor<3, 3>(0, 0);
         const cv::Vec3d ta(a.T_cw(0, 3), a.T_cw(1, 3), a.T_cw(2, 3));
         const cv::Vec3d tb(b.T_cw(0, 3), b.T_cw(1, 3), b.T_cw(2, 3));
@@ -144,6 +154,13 @@ struct MonoOdometry::Impl {
 
             b.pt3d[m.trainIdx] = cv::Point3d(X[0], X[1], X[2]);
             b.has3d[m.trainIdx] = 1;
+            if (ba_recording) {
+                const int id = static_cast<int>(ba_landmarks.size());
+                ba_landmarks.push_back(b.pt3d[m.trainIdx]);
+                b.pt_id[m.trainIdx] = id;
+                recordObservation(b.slot, id, b.kp[m.trainIdx].pt);
+                recordObservation(a.slot, id, a.kp[m.queryIdx].pt);
+            }
             ++count;
         }
         return count;
@@ -189,6 +206,13 @@ struct MonoOdometry::Impl {
         std::vector<int> sel;
         for (std::size_t i = 0; i < ms.size(); ++i) {
             if (mask.at<uchar>(static_cast<int>(i))) sel.push_back(static_cast<int>(i));
+        }
+        if (ba_recording) {
+            // The window of the self-calibration starts with the initialization pair.
+            resetWindow();
+            ref_frame->slot = 0;
+            cur.slot = 1;
+            ba_T = {ref.T_cw, cur.T_cw};
         }
         const int count = triangulate(ref, cur, ms, sel, opt.init_min_tri_angle_deg);
         if (count < opt.init_min_points) {
@@ -347,6 +371,8 @@ struct MonoOdometry::Impl {
         r.num_keypoints = static_cast<int>(cur.kp.size());
         r.image_width = static_cast<int>(std::lround(gray.cols * opt.scale));
         r.image_height = static_cast<int>(std::lround(gray.rows * opt.scale));
+        img_w = r.image_width;
+        img_h = r.image_height;
 
         // Keyframe gate: only frames with enough innovation go to the odometry.
         if (!keyframeGate(cur, r)) {
@@ -355,6 +381,7 @@ struct MonoOdometry::Impl {
             r.status = text;
             r.initialized = initialized;
             r.T_world_cam = last_T_cw.inv();
+            r.focal_px = focal;
             r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
             return r;
         }
@@ -388,6 +415,7 @@ struct MonoOdometry::Impl {
 
         r.initialized = initialized;
         r.T_world_cam = last_T_cw.inv();
+        r.focal_px = focal;
         r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
         return r;
     }
@@ -420,6 +448,12 @@ struct MonoOdometry::Impl {
         r.num_inliers = pnp.num_inliers;
         r.status = "tracking";
         applyMotionModel(cur, r);
+        // Self-calibration window: tracked keyframes (not constant-velocity guesses).
+        if (ba_recording && r.pose_updated &&
+            static_cast<int>(ba_T.size()) < opt.calib_num_keyframes) {
+            cur.slot = static_cast<int>(ba_T.size());
+            ba_T.push_back(cur.T_cw);
+        }
 
         // Points for the next frame: PnP inliers keep their 3D point (consistent
         // scale), everything else is triangulated from (prev, cur).
@@ -429,6 +463,10 @@ struct MonoOdometry::Impl {
             if (pnp.inlier[i] && prev.has3d[q]) {
                 cur.pt3d[t] = prev.pt3d[q];
                 cur.has3d[t] = 1;
+                if (ba_recording && prev.pt_id[q] >= 0) {  // same tie point, one more observation
+                    cur.pt_id[t] = prev.pt_id[q];
+                    recordObservation(cur.slot, prev.pt_id[q], cur.kp[t].pt);
+                }
             } else {
                 fresh.push_back(static_cast<int>(i));
             }
@@ -437,16 +475,85 @@ struct MonoOdometry::Impl {
 
         last_T_cw = cur.T_cw;
         prev_frame = std::make_unique<Frame>(std::move(cur));
+
+        if (ba_recording && static_cast<int>(ba_T.size()) >= opt.calib_num_keyframes) {
+            selfCalibrate(r);
+        }
     }
 
-    void reset() {
+    // ------------------------------------------------ focal self-calibration --
+    void recordObservation(int slot, int id, const cv::Point2f& p) {
+        if (slot >= 0) ba_obs.push_back({slot, id, p.x, p.y});
+    }
+
+    void resetWindow() {
+        ba_T.clear();
+        ba_landmarks.clear();
+        ba_obs.clear();
+    }
+
+    // Pinhole with fx = fy = f, principal point at the image centre, no distortion.
+    void setIntrinsics(double f) {
+        calib.fx = calib.fy = f;
+        calib.cx = img_w / 2.0;
+        calib.cy = img_h / 2.0;
+        calib.dist = {0, 0, 0, 0};
+        calib.width = img_w;
+        calib.height = img_h;
+        focal = f;
+        K = (cv::Mat_<double>(3, 3) << f, 0, calib.cx, 0, f, calib.cy, 0, 0, 1);
+        distCoeffs = cv::Mat::zeros(1, 4, CV_64F);
+    }
+
+    // Bundle adjustment of the recorded window (poses, tie points, focal length). If it
+    // succeeds the focal length is replaced and the odometry restarts: the trajectory
+    // is reset and the initialization starts again.
+    void selfCalibrate(FrameResult& r) {
+        ba_recording = false;  // once per run (reset() re-arms it)
+        BaInput in;
+        in.T_cw = ba_T;
+        in.points = ba_landmarks;
+        in.observations = ba_obs;
+        in.focal0 = focal;
+        in.cx = img_w / 2.0;
+        in.cy = img_h / 2.0;
+        const BaResult res = refineFocal(in);
+        resetWindow();
+
+        r.ba_rmse_before = res.rmse_before;
+        r.ba_rmse_after = res.rmse_after;
+        r.ba_num_points = res.num_points;
+        char text[200];
+        if (res.ok && res.rmse_after < 5.0) {
+            std::snprintf(text, sizeof text,
+                          "self-calibration: f %.1f -> %.1f px (RMSE %.2f -> %.2f px, %d pts), restarting",
+                          focal, res.focal, res.rmse_before, res.rmse_after, res.num_points);
+            setIntrinsics(res.focal);
+            restart();
+            r.calibration_updated = true;
+        } else {
+            std::snprintf(text, sizeof text, "self-calibration skipped: %s",
+                          res.ok ? "reprojection error too large" : res.message.c_str());
+        }
+        r.status = text;
+    }
+
+    // Forget the map and the trajectory, keep the intrinsics.
+    void restart() {
         initialized = false;
         ref_frame.reset();
         prev_frame.reset();
         last_T_cw = cv::Matx44d::eye();
         pose_n1 = pose_n2 = std::nullopt;
         kf_frame.reset();
+        ref_age = 0;
         lost_frames = 0;
+    }
+
+    void reset() {
+        restart();
+        resetWindow();
+        ba_recording = opt.self_calibrate;
     }
 
     Calibration calib;
@@ -464,6 +571,13 @@ struct MonoOdometry::Impl {
     std::optional<cv::Matx44d> pose_n1, pose_n2;  // T_world_cam of frames n-1, n-2
     std::unique_ptr<Frame> kf_frame;  // last keyframe (features only), reference of the gate
     int lost_frames = 0;
+
+    // Self-calibration window: poses of its frames, tie points and 2D observations.
+    bool ba_recording = false;
+    std::vector<cv::Matx44d> ba_T;
+    std::vector<cv::Point3d> ba_landmarks;
+    std::vector<BaObservation> ba_obs;
+    int img_w = 0, img_h = 0;  // processed image size
 };
 
 MonoOdometry::MonoOdometry(const Calibration& calibration, const OdometryOptions& options)

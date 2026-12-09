@@ -35,6 +35,8 @@ if(NOT TARGET Eigen3::Eigen)
 endif()
 set(EIGEN3_INCLUDE_DIR \"${eigen_SOURCE_DIR}\")
 set(EIGEN3_INCLUDE_DIRS \"${eigen_SOURCE_DIR}\")
+set(Eigen3_VERSION 3.4.0)
+set(EIGEN3_VERSION_STRING 3.4.0)
 set(Eigen3_FOUND TRUE)
 ")
 file(WRITE "${EIGEN_STUB_DIR}/Eigen3ConfigVersion.cmake" "
@@ -54,11 +56,36 @@ if(NOT poselib_POPULATED)
   add_subdirectory(${poselib_SOURCE_DIR} ${poselib_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
 
+# Ceres Solver (bundle adjustment for the focal length self-calibration). 2.1.0 is the
+# last release that can use its own minimal glog (MINIGLOG), so Android needs neither
+# glog, gflags nor Abseil. Dense Eigen solvers only: no SuiteSparse, no LAPACK.
+FetchContent_Declare(ceres
+  URL https://github.com/ceres-solver/ceres-solver/archive/refs/tags/2.1.0.zip)
+set(MINIGLOG ON CACHE BOOL "" FORCE)
+set(GFLAGS OFF CACHE BOOL "" FORCE)
+set(SUITESPARSE OFF CACHE BOOL "" FORCE)
+set(CXSPARSE OFF CACHE BOOL "" FORCE)
+set(LAPACK OFF CACHE BOOL "" FORCE)
+set(EIGENSPARSE OFF CACHE BOOL "" FORCE)
+set(SCHUR_SPECIALIZATIONS OFF CACHE BOOL "" FORCE)  # much faster build, generic Schur solver
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(BUILD_DOCUMENTATION OFF CACHE BOOL "" FORCE)
+set(PROVIDE_UNINSTALL_TARGET OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_GetProperties(ceres)
+if(NOT ceres_POPULATED)
+  FetchContent_Populate(ceres)
+  add_subdirectory(${ceres_SOURCE_DIR} ${ceres_BINARY_DIR} EXCLUDE_FROM_ALL)
+endif()
+
 # ---------------------------------------------------------------- library --
 add_library(cslam_vo SHARED
   mono_odometry.cpp
+  focal_calibration.cpp
   preview.cpp
   jni_bridge.cpp)
-target_link_libraries(cslam_vo PRIVATE OpenCV::opencv_java4 PoseLib::PoseLib log)
+target_link_libraries(cslam_vo PRIVATE OpenCV::opencv_java4 PoseLib::PoseLib ceres log)
 # Android 15+ devices use 16 KB pages
 target_link_options(cslam_vo PRIVATE -Wl,-z,max-page-size=16384)
