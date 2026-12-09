@@ -6,7 +6,7 @@
 //   [8] median keypoint displacement (px)  [9] verified matches of the keyframe gate
 //   [10..25] T_world_cam, row-major 4x4
 //   [26] focal_px  [27] calibration_updated  [28] BA RMSE before  [29] BA RMSE after
-//   [30] BA tie points
+//   [30] BA tie points  [31] map id
 #include <jni.h>
 
 #include <android/log.h>
@@ -14,11 +14,12 @@
 
 #include "mono_odometry.h"
 #include "preview.h"
+#include "trajectory_eval.h"
 
 namespace {
 
 constexpr const char* kTag = "ColmapSlamVO";
-constexpr int kResultSize = 31;
+constexpr int kResultSize = 32;
 
 struct Handle {
     cslam::MonoOdometry vo;
@@ -54,6 +55,7 @@ jdoubleArray pack(JNIEnv* env, Handle& h, const cslam::FrameResult& r) {
     v[28] = r.ba_rmse_before;
     v[29] = r.ba_rmse_after;
     v[30] = static_cast<double>(r.ba_num_points);
+    v[31] = static_cast<double>(r.map_id);
     h.last_status = r.status;
     __android_log_print(ANDROID_LOG_INFO, kTag,
                         "kp=%d matches=%d verified=%d median=%.1fpx points=%d inliers=%d "
@@ -78,7 +80,8 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
     JNIEnv* env, jobject, jdouble fx, jdouble fy, jdouble cx, jdouble cy, jdouble k1, jdouble k2,
-    jdouble p1, jdouble p2, jint width, jint height, jint numFeatures, jdouble scale) {
+    jdouble p1, jdouble p2, jint width, jint height, jint numFeatures, jdouble scale,
+    jint calibKeyframes, jboolean motionCheck) {
     try {
         cslam::Calibration c;
         c.fx = fx;
@@ -91,6 +94,9 @@ JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
         cslam::OdometryOptions o;
         o.num_features = numFeatures;
         o.scale = scale;
+        o.calib_num_keyframes = calibKeyframes;
+        o.motion_check = motionCheck;
+        o.self_calibrate = calibKeyframes >= 3;  // fewer: self-calibration off
         return reinterpret_cast<jlong>(new Handle(c, o));
     } catch (const std::exception& e) {
         throwJava(env, e.what());
@@ -156,6 +162,28 @@ JNIEXPORT jintArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativePrevi
     const jint size[2] = {img.cols, img.rows};
     env->SetIntArrayRegion(out, 0, 2, size);
     env->SetIntArrayRegion(out, 2, count, reinterpret_cast<const jint*>(img.data));
+    return out;
+}
+
+// Sim3 alignment of estimated positions onto ground truth positions (x y z, interleaved).
+// Returns [ok, scale, rmse, mean, median, max, count].
+JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_TrajectoryEvaluator_nativeAlign(
+    JNIEnv* env, jobject, jdoubleArray est, jdoubleArray gt) {
+    const jsize n = env->GetArrayLength(est) / 3;
+    if (env->GetArrayLength(gt) / 3 != n) return nullptr;
+    std::vector<double> e(3 * static_cast<size_t>(n)), g(3 * static_cast<size_t>(n));
+    env->GetDoubleArrayRegion(est, 0, 3 * n, e.data());
+    env->GetDoubleArrayRegion(gt, 0, 3 * n, g.data());
+    std::vector<cv::Point3d> pe, pg;
+    for (jsize i = 0; i < n; ++i) {
+        pe.emplace_back(e[3 * i], e[3 * i + 1], e[3 * i + 2]);
+        pg.emplace_back(g[3 * i], g[3 * i + 1], g[3 * i + 2]);
+    }
+    const cslam::AlignResult a = cslam::alignSim3(pe, pg);
+    const double v[7] = {a.ok ? 1.0 : 0.0, a.scale, a.rmse, a.mean, a.median, a.max,
+                         static_cast<double>(a.count)};
+    jdoubleArray out = env->NewDoubleArray(7);
+    if (out) env->SetDoubleArrayRegion(out, 0, 7, v);
     return out;
 }
 

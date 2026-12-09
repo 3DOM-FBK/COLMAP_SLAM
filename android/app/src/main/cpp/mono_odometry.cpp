@@ -382,6 +382,7 @@ struct MonoOdometry::Impl {
             r.initialized = initialized;
             r.T_world_cam = last_T_cw.inv();
             r.focal_px = focal;
+            r.map_id = map_counter;
             r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
             return r;
         }
@@ -403,6 +404,7 @@ struct MonoOdometry::Impl {
                     prev_frame = std::make_unique<Frame>(std::move(cur));
                     ref_frame.reset();
                     initialized = true;
+                    ++map_counter;
                     lost_frames = 0;
                 } else if (ref_age >= opt.init_max_gap || r.num_matches < opt.init_min_matches) {
                     // The reference is too old, or too little of it is still visible.
@@ -416,6 +418,7 @@ struct MonoOdometry::Impl {
         r.initialized = initialized;
         r.T_world_cam = last_T_cw.inv();
         r.focal_px = focal;
+        r.map_id = map_counter;
         r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
         return r;
     }
@@ -571,6 +574,7 @@ struct MonoOdometry::Impl {
     std::optional<cv::Matx44d> pose_n1, pose_n2;  // T_world_cam of frames n-1, n-2
     std::unique_ptr<Frame> kf_frame;  // last keyframe (features only), reference of the gate
     int lost_frames = 0;
+    int map_counter = 0;
 
     // Self-calibration window: poses of its frames, tie points and 2D observations.
     bool ba_recording = false;

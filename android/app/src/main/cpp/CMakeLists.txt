@@ -85,6 +85,7 @@ add_library(cslam_vo SHARED
   mono_odometry.cpp
   focal_calibration.cpp
   preview.cpp
+  trajectory_eval.cpp
   jni_bridge.cpp)
 target_link_libraries(cslam_vo PRIVATE OpenCV::opencv_java4 PoseLib::PoseLib ceres log)
 # Android 15+ devices use 16 KB pages

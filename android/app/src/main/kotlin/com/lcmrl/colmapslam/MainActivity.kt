@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -24,6 +25,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,9 +67,11 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     val datasetDir = File(getExternalFilesDir(null), "dataset").apply { mkdirs() }
+    // adb shell am start -n com.lcmrl.colmapslam/.MainActivity --ez autorun true
+    val autorun = intent.getBooleanExtra("autorun", false)
     setContent {
       MaterialTheme {
-        OdometryScreen(datasetDir)
+        OdometryScreen(datasetDir, autorun)
       }
     }
   }
@@ -94,7 +98,7 @@ private fun frameInfo(prefix: String, r: FrameResult) =
     if (r.isKeyframe) "  [KF]" else ""
 
 @Composable
-private fun OdometryScreen(datasetDir: File) {
+private fun OdometryScreen(datasetDir: File, autorun: Boolean) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val trajectory = remember { mutableStateListOf<TrackPoint>() }
@@ -190,6 +194,8 @@ private fun OdometryScreen(datasetDir: File) {
     if (granted) startCamera() else status = "Camera permission denied"
   }
 
+  LaunchedEffect(Unit) { if (autorun) startSimulator() }
+
   Column(Modifier.fillMaxSize().statusBarsPadding().padding(16.dp)) {
     Text("Monocular ORB visual odometry", style = MaterialTheme.typography.titleLarge)
     Text(status, style = MaterialTheme.typography.bodyMedium)
@@ -242,18 +248,142 @@ private suspend fun runSequence(
   val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
   BitmapFactory.decodeFile(images.first().path, bounds)
   val calibration = loadCalibration(dir, bounds.outWidth, bounds.outHeight)
+  // Optional dataset/options.txt: num_features, scale, calib_keyframes (< 3: no self-calibration).
+  val options = readKeyValues(File(dir, "options.txt"))
+  val numFeatures = options["num_features"]?.toIntOrNull() ?: 1000
+  val scale = options["scale"]?.toDoubleOrNull() ?: 1.0
+  val calibKeyframes = options["calib_keyframes"]?.toIntOrNull() ?: 10
+  val motionCheck = options["motion_check"] != "0"
+  // Optional dataset/groundtruth.txt: "<image file name without extension> x y z" (metres).
+  val groundTruth = loadGroundTruth(File(dir, "groundtruth.txt"))
+
   onStatus("Running on ${images.size} images (${bounds.outWidth}x${bounds.outHeight})")
+  val keyframes = mutableListOf<EvalPoint>()
+  val events = mutableListOf<String>()
+  var lost = 0
+  var processed = 0
   try {
-    VisualOdometry(calibration, numFeatures = 1000).use { vo ->
+    VisualOdometry(calibration, numFeatures, scale, calibKeyframes, motionCheck).use { vo ->
       for ((i, file) in images.withIndex()) {
         if (!currentCoroutineContext().isActive) break
-        onFrame(i + 1, images.size, vo.processFile(file.path))
+        val r = vo.processFile(file.path)
+        onFrame(i + 1, images.size, r)
+        processed++
+        val name = file.nameWithoutExtension
+        if (r.status.startsWith("tracking lost")) lost++
+        if (r.calibrationUpdated || r.status.startsWith("self-calibration")) {
+          events += "frame ${i + 1} ($name): ${r.status}"
+        }
+        if (r.initialized && r.isKeyframe && r.poseUpdated) {
+          keyframes += EvalPoint(r.mapId, name, doubleArrayOf(r.x, r.y, r.z), groundTruth[name])
+        }
       }
     }
-    onStatus("Done: ${images.size} images")
+    val report = buildReport(
+      dir, images.size, processed, lost, calibration, calibKeyframes, motionCheck, numFeatures, scale,
+      events, keyframes, groundTruth.isNotEmpty(),
+    )
+    onStatus(report)
   } catch (e: Exception) {
     onStatus("Error: ${e.message}")
   }
+}
+
+private class EvalPoint(val map: Int, val name: String, val est: DoubleArray, val gt: DoubleArray?)
+
+private fun readKeyValues(file: File): Map<String, String> =
+  if (!file.exists()) {
+    emptyMap()
+  } else {
+    file.readLines().mapNotNull { line ->
+      val s = line.substringBefore('#').trim()
+      val i = s.indexOf('=')
+      if (i <= 0) null else s.substring(0, i).trim() to s.substring(i + 1).trim()
+    }.toMap()
+  }
+
+private fun loadGroundTruth(file: File): Map<String, DoubleArray> {
+  if (!file.exists()) return emptyMap()
+  val out = HashMap<String, DoubleArray>()
+  for (line in file.readLines()) {
+    val f = line.trim().split(Regex("\\s+"))
+    if (f.size < 4) continue
+    val v = f.drop(1).take(3).map { it.toDoubleOrNull() }
+    if (v.any { it == null }) continue
+    out[f[0]] = doubleArrayOf(v[0]!!, v[1]!!, v[2]!!)
+  }
+  return out
+}
+
+// Text report: self-calibration events and, per map (each has its own scale), the keyframe
+// position error after a similarity alignment onto the ground truth. Also saved next to the
+// dataset folder (output/report.txt, output/keyframes.txt) and logged under the tag VOEval.
+private fun buildReport(
+  dir: File,
+  numImages: Int,
+  processed: Int,
+  lost: Int,
+  calibration: Calibration,
+  calibKeyframes: Int,
+  motionCheck: Boolean,
+  numFeatures: Int,
+  scale: Double,
+  events: List<String>,
+  keyframes: List<EvalPoint>,
+  hasGroundTruth: Boolean,
+): String {
+  val lines = mutableListOf<String>()
+  lines += "Images: $processed/$numImages processed, features $numFeatures, scale $scale, " +
+    "calib_keyframes $calibKeyframes, motion_check ${if (motionCheck) 1 else 0}"
+  lines += "Initial calibration: fx %.2f fy %.2f cx %.2f cy %.2f, k1 %.4f k2 %.4f".format(
+    calibration.fx, calibration.fy, calibration.cx, calibration.cy, calibration.k1, calibration.k2,
+  )
+  lines += events
+  val maps = keyframes.groupBy { it.map }.toSortedMap()
+  lines += "Keyframes with a pose: ${keyframes.size} in ${maps.size} map(s), tracking lost $lost times"
+  if (!hasGroundTruth) lines += "No groundtruth.txt: no error computed"
+  for ((id, pts) in maps) {
+    val withGt = pts.filter { it.gt != null }
+    var text = "Map $id: ${pts.size} keyframes (${pts.first().name} .. ${pts.last().name})"
+    if (hasGroundTruth) {
+      val a = if (withGt.size >= 3) {
+        TrajectoryEvaluator.align(
+          withGt.flatMap { it.est.asList() }.toDoubleArray(),
+          withGt.flatMap { it.gt!!.asList() }.toDoubleArray(),
+        )
+      } else {
+        null
+      }
+      var path = 0.0
+      for (k in 1 until withGt.size) {
+        val p = withGt[k - 1].gt!!
+        val q = withGt[k].gt!!
+        path += Math.sqrt((p[0] - q[0]).let { it * it } + (p[1] - q[1]).let { it * it } +
+          (p[2] - q[2]).let { it * it })
+      }
+      text += if (a == null) {
+        ": too few keyframes (${withGt.size}) or no motion for an alignment"
+      } else {
+        ": ATE RMSE %.3f m (mean %.3f, median %.3f, max %.3f), scale %.4f, ".format(
+          a.rmse, a.mean, a.median, a.max, a.scale,
+        ) + "ground-truth path %.1f m (RMSE = %.1f%% of it)".format(path, 100 * a.rmse / path)
+      }
+    }
+    lines += text
+  }
+
+  runCatching {
+    val out = File(dir.parentFile, "output").apply { mkdirs() }
+    File(out, "report.txt").writeText(lines.joinToString("\n") + "\n")
+    File(out, "keyframes.txt").writeText(
+      "# map image est_x est_y est_z gt_x gt_y gt_z\n" + keyframes.joinToString("\n") { k ->
+        "${k.map} ${k.name} ${k.est.joinToString(" ")} ${k.gt?.joinToString(" ") ?: "nan nan nan"}"
+      } + "\n",
+    )
+  }
+  lines.forEach { Log.i("VOEval", it) }
+  Log.i("VOEval", "DONE")
+  return lines.joinToString("\n")
 }
 
 /** Camera position in the world frame (first camera frame, OpenCV axes: X right, Y down, Z forward). */

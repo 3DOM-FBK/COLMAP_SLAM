@@ -103,6 +103,9 @@ struct FrameResult {
     // true the bundle adjustment of this frame replaced it, the odometry was
     // restarted (T_world_cam is the identity again) and the ba_* fields describe it.
     double focal_px = 0;
+    // Number of the current map: it increases at every (re)initialization, and each map has
+    // its own arbitrary scale. 0 until the first initialization.
+    int map_id = 0;
     bool calibration_updated = false;
     double ba_rmse_before = 0, ba_rmse_after = 0;  // reprojection RMSE (px)
     int ba_num_points = 0;

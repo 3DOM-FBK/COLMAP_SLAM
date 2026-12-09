@@ -52,6 +52,8 @@ data class FrameResult(
   val baRmseBefore: Double,
   val baRmseAfter: Double,
   val baNumPoints: Int,
+  /** Number of the current map, it increases at every (re)initialization (own scale per map). */
+  val mapId: Int,
   /** T_world_cam (camera to world), row-major 4x4. Arbitrary scale (monocular). */
   val pose: DoubleArray,
   val status: String,
@@ -72,6 +74,10 @@ class VisualOdometry(
   numFeatures: Int = 1000,
   /** Images are resized by this factor before processing, intrinsics follow. */
   scale: Double = 1.0,
+  /** Keyframes used by the focal length self-calibration (bundle adjustment), < 3 turns it off. */
+  calibKeyframes: Int = 10,
+  /** Constant-velocity check: a PnP pose far from the prediction is replaced by it. */
+  motionCheck: Boolean = true,
   /** Fills [FrameResult.preview]. */
   private val withPreview: Boolean = true,
 ) : AutoCloseable {
@@ -79,7 +85,8 @@ class VisualOdometry(
   private var handle: Long = nativeCreate(
     calibration.fx, calibration.fy, calibration.cx, calibration.cy,
     calibration.k1, calibration.k2, calibration.p1, calibration.p2,
-    calibration.width, calibration.height, numFeatures, scale,
+    calibration.width, calibration.height, numFeatures, scale, calibKeyframes,
+    motionCheck,
   )
 
   /** Processes an image file (any format OpenCV reads), read as grayscale. */
@@ -114,6 +121,7 @@ class VisualOdometry(
     baRmseBefore = v[28],
     baRmseAfter = v[29],
     baNumPoints = v[30].toInt(),
+    mapId = v[31].toInt(),
     pose = v.copyOfRange(10, 26),
     status = nativeLastStatus(handle),
     preview = if (withPreview) readPreview() else null,
@@ -130,7 +138,8 @@ class VisualOdometry(
   private external fun nativeCreate(
     fx: Double, fy: Double, cx: Double, cy: Double,
     k1: Double, k2: Double, p1: Double, p2: Double,
-    width: Int, height: Int, numFeatures: Int, scale: Double,
+    width: Int, height: Int, numFeatures: Int, scale: Double, calibKeyframes: Int,
+    motionCheck: Boolean,
   ): Long
 
   private external fun nativeDestroy(handle: Long)
