@@ -11,7 +11,11 @@
 //      triangulation of the new matches for the next frame.
 //   4. Constant-velocity check: a pose that is far from the prediction is
 //      replaced by the prediction (and flagged as not updated).
-//   5. Keyframe selection (rotation / translation / frame gap).
+//   5. Keyframe gate (every frame, ORB only): the frame is matched to the last
+//      keyframe, the matches are verified with an essential matrix (RANSAC), and
+//      the median length of the keypoint displacement vectors of the verified
+//      matches decides: >= kf_min_median_px (10 px) makes the frame a keyframe.
+//      Only keyframes go through steps 2-4, the other frames keep the last pose.
 //
 // Poses are T_world_cam (camera-to-world), the world frame being the camera
 // frame of the first reference image.
@@ -20,6 +24,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <opencv2/core.hpp>
@@ -60,10 +65,9 @@ struct OdometryOptions {
     bool motion_check = true;
     double cv_max_rotation_deg = 10.0;
     double cv_max_translation = 0.7;  // fraction of the predicted step length
-    // keyframes (translation in map units, arbitrary in mono: 0 = off)
-    double kf_min_translation = 0.0;
-    double kf_min_rotation_deg = 10.0;
-    int kf_max_frame_gap = 10;
+    // keyframe gate
+    double kf_min_median_px = 10.0;  // median verified keypoint displacement (processed image px)
+    int kf_min_matches = 8;          // fewer matches with the last keyframe: overlap lost -> keyframe
 };
 
 struct FrameResult {
@@ -77,6 +81,14 @@ struct FrameResult {
     int num_inliers = 0;  // PnP inliers (or initialization inliers)
     double time_ms = 0;
     std::string status;
+
+    // Keyframe gate. The verified keypoints (essential matrix inliers) of the last
+    // keyframe and of this frame, in pixels of the processed (resized) image of
+    // image_width x image_height: vectors[i] = {position in the keyframe, position here}.
+    double median_disp_px = 0;
+    int num_verified = 0;
+    int image_width = 0, image_height = 0;
+    std::vector<std::pair<cv::Point2f, cv::Point2f>> vectors;
 };
 
 class MonoOdometry {

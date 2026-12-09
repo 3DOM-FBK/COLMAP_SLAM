@@ -9,13 +9,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,9 +30,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -81,7 +88,8 @@ private fun loadCalibration(dir: File, imageWidth: Int, imageHeight: Int): Calib
 
 private fun frameInfo(prefix: String, r: FrameResult) =
   "$prefix  ${"%.0f".format(r.timeMs)} ms  kp ${r.numKeypoints}  " +
-    "matches ${r.numMatches}  inliers ${r.numInliers}  ${r.status}" +
+    "verified ${r.numVerified}  median ${"%.1f".format(r.medianDisplacementPx)} px  " +
+    "inliers ${r.numInliers}  ${r.status}" +
     if (r.isKeyframe) "  [KF]" else ""
 
 @Composable
@@ -93,6 +101,8 @@ private fun OdometryScreen(datasetDir: File) {
   var stopAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   var status by remember { mutableStateOf("Choose Run simulator or Run (camera)") }
   var info by remember { mutableStateOf("") }
+  // Camera stream with the keypoint displacement vectors and the keyframe light.
+  var preview by remember { mutableStateOf<ImageBitmap?>(null) }
 
   fun finish(message: String) {
     running = false
@@ -102,6 +112,7 @@ private fun OdometryScreen(datasetDir: File) {
 
   fun startSimulator() {
     trajectory.clear()
+    preview = null
     running = true
     val job = scope.launch(Dispatchers.Default) {
       try {
@@ -110,8 +121,9 @@ private fun OdometryScreen(datasetDir: File) {
           onStatus = { s -> withContext(Dispatchers.Main) { status = s } },
           onFrame = { i, n, r ->
             withContext(Dispatchers.Main) {
-              if (r.initialized) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
+              if (r.initialized && r.isKeyframe) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
               info = frameInfo("frame $i/$n", r)
+              r.preview?.let { preview = it.asImageBitmap() }
             }
           },
         )
@@ -127,6 +139,7 @@ private fun OdometryScreen(datasetDir: File) {
 
   fun startCamera() {
     trajectory.clear()
+    preview = null
     running = true
     scope.launch {
       try {
@@ -138,8 +151,9 @@ private fun OdometryScreen(datasetDir: File) {
           context, camera, calibration.calibration,
           onResult = { i, r ->
             scope.launch(Dispatchers.Main) {
-              if (r.initialized) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
+              if (r.initialized && r.isKeyframe) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
               info = frameInfo("frame $i", r)
+              r.preview?.let { preview = it.asImageBitmap() }
             }
           },
           onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
@@ -182,7 +196,19 @@ private fun OdometryScreen(datasetDir: File) {
       ) { Text("Run") }
       Button(enabled = running, onClick = { stopAction?.invoke() }) { Text("Stop") }
     }
-    TrajectoryView(trajectory, Modifier.fillMaxWidth().weight(1f))
+    Box(Modifier.fillMaxWidth().weight(1f)) {
+      TrajectoryView(trajectory, Modifier.fillMaxSize())
+      preview?.let {
+        Image(
+          bitmap = it,
+          contentDescription = "Camera stream: keypoint displacement vectors (green), keyframe light",
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .width(180.dp)
+            .border(1.dp, Color.Gray),
+        )
+      }
+    }
   }
 }
 

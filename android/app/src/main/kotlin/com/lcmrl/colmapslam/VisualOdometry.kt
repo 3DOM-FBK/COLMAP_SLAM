@@ -1,5 +1,7 @@
 package com.lcmrl.colmapslam
 
+import android.graphics.Bitmap
+
 /** OPENCV camera model (fx fy cx cy k1 k2 p1 p2) of the images that are processed. */
 data class Calibration(
   val fx: Double,
@@ -24,15 +26,25 @@ data class Calibration(
 data class FrameResult(
   val poseUpdated: Boolean,
   val initialized: Boolean,
+  /**
+   * The frame is a keyframe: its median keypoint displacement since the last keyframe is
+   * at least 10 px, so it was passed to the odometry. Other frames are skipped.
+   */
   val isKeyframe: Boolean,
   val numMatches: Int,
   val numPoints: Int,
   val numInliers: Int,
   val timeMs: Double,
   val numKeypoints: Int,
+  /** Median length (px) of the displacement vectors of the verified keypoints. */
+  val medianDisplacementPx: Double,
+  /** Matches with the last keyframe that passed the essential-matrix check. */
+  val numVerified: Int,
   /** T_world_cam (camera to world), row-major 4x4. Arbitrary scale (monocular). */
   val pose: DoubleArray,
   val status: String,
+  /** Frame with the displacement vectors (green) and the keyframe light, for display. */
+  val preview: Bitmap? = null,
 ) {
   val x get() = pose[3]
   val y get() = pose[7]
@@ -48,6 +60,8 @@ class VisualOdometry(
   numFeatures: Int = 1000,
   /** Images are resized by this factor before processing, intrinsics follow. */
   scale: Double = 1.0,
+  /** Fills [FrameResult.preview]. */
+  private val withPreview: Boolean = true,
 ) : AutoCloseable {
 
   private var handle: Long = nativeCreate(
@@ -81,9 +95,20 @@ class VisualOdometry(
     numInliers = v[5].toInt(),
     timeMs = v[6],
     numKeypoints = v[7].toInt(),
-    pose = v.copyOfRange(8, 24),
+    medianDisplacementPx = v[8],
+    numVerified = v[9].toInt(),
+    pose = v.copyOfRange(10, 26),
     status = nativeLastStatus(handle),
+    preview = if (withPreview) readPreview() else null,
   )
+
+  // nativePreview returns [width, height, ARGB pixels...]
+  private fun readPreview(): Bitmap? {
+    val data = nativePreview(handle) ?: return null
+    val w = data[0]
+    val h = data[1]
+    return Bitmap.createBitmap(data, 2, w, w, h, Bitmap.Config.ARGB_8888)
+  }
 
   private external fun nativeCreate(
     fx: Double, fy: Double, cx: Double, cy: Double,
@@ -98,6 +123,7 @@ class VisualOdometry(
     handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int,
   ): DoubleArray
   private external fun nativeLastStatus(handle: Long): String
+  private external fun nativePreview(handle: Long): IntArray?
 
   companion object {
     init {

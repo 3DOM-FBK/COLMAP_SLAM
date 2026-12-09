@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <optional>
 #include <stdexcept>
 
@@ -277,15 +278,55 @@ struct MonoOdometry::Impl {
         pose_n1 = T_wc;
     }
 
-    bool isKeyframe(const FrameResult& r) const {
-        if (!initialized) return false;
-        if (!last_kf_pose) return true;
-        if (!r.pose_updated) return false;
-        const cv::Matx44d T_kf_curr = last_kf_pose->inv() * r.T_world_cam;
-        return (opt.kf_min_translation > 0 && translationNorm(T_kf_curr) >= opt.kf_min_translation) ||
-               (opt.kf_min_rotation_deg > 0 &&
-                rotationAngleDeg(T_kf_curr) >= opt.kf_min_rotation_deg) ||
-               (opt.kf_max_frame_gap > 0 && frames_since_kf >= opt.kf_max_frame_gap);
+    // ------------------------------------------------------- keyframe gate --
+    // Is there enough innovation since the last keyframe? ORB matches between the
+    // last keyframe and `cur` are verified with an essential matrix (RANSAC, on
+    // normalized coordinates); the median length (pixels) of the displacement
+    // vectors of the verified keypoints is compared with kf_min_median_px. Fills
+    // the vectors and the median in r for the visualization.
+    bool keyframeGate(const Frame& cur, FrameResult& r) {
+        if (!kf_frame) {
+            r.status = "first keyframe";
+            return true;
+        }
+        const Frame& kf = *kf_frame;
+        const std::vector<cv::DMatch> ms = match(kf, cur);
+        r.num_matches = static_cast<int>(ms.size());
+        if (r.num_matches < opt.kf_min_matches) {
+            r.status = "keyframe: overlap with the last keyframe lost";
+            return true;
+        }
+
+        std::vector<cv::Point2f> pa, pb;
+        pa.reserve(ms.size());
+        pb.reserve(ms.size());
+        for (const auto& m : ms) {
+            pa.push_back(kf.norm[m.queryIdx]);
+            pb.push_back(cur.norm[m.trainIdx]);
+        }
+        cv::Mat mask;
+        const cv::Mat E = cv::findEssentialMat(pa, pb, 1.0, cv::Point2d(0, 0), cv::RANSAC, 0.999,
+                                               opt.init_ransac_px / focal, mask);
+        const bool verified = !E.empty() && mask.rows == static_cast<int>(ms.size());
+
+        std::vector<double> norms;
+        norms.reserve(ms.size());
+        r.vectors.reserve(ms.size());
+        for (std::size_t i = 0; i < ms.size(); ++i) {
+            if (verified && !mask.at<uchar>(static_cast<int>(i))) continue;
+            const cv::Point2f& a = kf.kp[ms[i].queryIdx].pt;
+            const cv::Point2f& b = cur.kp[ms[i].trainIdx].pt;
+            r.vectors.emplace_back(a, b);
+            norms.push_back(std::hypot(b.x - a.x, b.y - a.y));
+        }
+        r.num_verified = static_cast<int>(norms.size());
+        if (norms.empty()) {
+            r.status = "keyframe: no verified matches";
+            return true;
+        }
+        std::nth_element(norms.begin(), norms.begin() + norms.size() / 2, norms.end());
+        r.median_disp_px = norms[norms.size() / 2];
+        return r.median_disp_px >= opt.kf_min_median_px;
     }
 
     void startReference(Frame&& f) {
@@ -304,6 +345,21 @@ struct MonoOdometry::Impl {
         }
         Frame cur = extract(gray);
         r.num_keypoints = static_cast<int>(cur.kp.size());
+        r.image_width = static_cast<int>(std::lround(gray.cols * opt.scale));
+        r.image_height = static_cast<int>(std::lround(gray.rows * opt.scale));
+
+        // Keyframe gate: only frames with enough innovation go to the odometry.
+        if (!keyframeGate(cur, r)) {
+            char text[64];
+            std::snprintf(text, sizeof text, "not a keyframe (median %.1f px)", r.median_disp_px);
+            r.status = text;
+            r.initialized = initialized;
+            r.T_world_cam = last_T_cw.inv();
+            r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
+            return r;
+        }
+        r.is_keyframe = true;
+        kf_frame = std::make_unique<Frame>(cur);  // copy: cur is handed to the odometry
 
         if (!initialized) {
             if (!ref_frame) {
@@ -332,12 +388,6 @@ struct MonoOdometry::Impl {
 
         r.initialized = initialized;
         r.T_world_cam = last_T_cw.inv();
-        ++frames_since_kf;
-        if (isKeyframe(r)) {
-            r.is_keyframe = true;
-            last_kf_pose = r.T_world_cam;
-            frames_since_kf = 0;
-        }
         r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
         return r;
     }
@@ -358,7 +408,6 @@ struct MonoOdometry::Impl {
                 initialized = false;
                 prev_frame.reset();
                 pose_n1 = pose_n2 = std::nullopt;
-                last_kf_pose = std::nullopt;
                 startReference(std::move(cur));
                 r.status = "tracking lost, re-initializing";
             }
@@ -395,8 +444,8 @@ struct MonoOdometry::Impl {
         ref_frame.reset();
         prev_frame.reset();
         last_T_cw = cv::Matx44d::eye();
-        pose_n1 = pose_n2 = last_kf_pose = std::nullopt;
-        frames_since_kf = 0;
+        pose_n1 = pose_n2 = std::nullopt;
+        kf_frame.reset();
         lost_frames = 0;
     }
 
@@ -413,8 +462,7 @@ struct MonoOdometry::Impl {
     int ref_age = 0;
     cv::Matx44d last_T_cw = cv::Matx44d::eye();
     std::optional<cv::Matx44d> pose_n1, pose_n2;  // T_world_cam of frames n-1, n-2
-    std::optional<cv::Matx44d> last_kf_pose;
-    int frames_since_kf = 0;
+    std::unique_ptr<Frame> kf_frame;  // last keyframe (features only), reference of the gate
     int lost_frames = 0;
 };
 

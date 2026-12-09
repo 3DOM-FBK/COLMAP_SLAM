@@ -3,23 +3,32 @@
 // A frame result is returned as a double array:
 //   [0] pose_updated  [1] initialized  [2] is_keyframe
 //   [3] matches  [4] points (PnP)  [5] inliers  [6] time ms  [7] keypoints
-//   [8..23] T_world_cam, row-major 4x4
+//   [8] median keypoint displacement (px)  [9] verified matches of the keyframe gate
+//   [10..25] T_world_cam, row-major 4x4
 #include <jni.h>
 
 #include <android/log.h>
 #include <opencv2/imgcodecs.hpp>
 
 #include "mono_odometry.h"
+#include "preview.h"
 
 namespace {
 
 constexpr const char* kTag = "ColmapSlamVO";
-constexpr int kResultSize = 24;
+constexpr int kResultSize = 26;
 
 struct Handle {
     cslam::MonoOdometry vo;
+    cv::Mat preview;  // BGRA: last frame, displacement vectors, keyframe light
     std::string last_status;
     Handle(const cslam::Calibration& c, const cslam::OdometryOptions& o) : vo(c, o) {}
+
+    cslam::FrameResult process(const cv::Mat& gray) {
+        cslam::FrameResult r = vo.process(gray);
+        preview = cslam::renderPreview(gray, r);
+        return r;
+    }
 };
 
 Handle* toHandle(jlong h) { return reinterpret_cast<Handle*>(h); }
@@ -32,15 +41,19 @@ jdoubleArray pack(JNIEnv* env, Handle& h, const cslam::FrameResult& r) {
                              static_cast<double>(r.num_points),
                              static_cast<double>(r.num_inliers),
                              r.time_ms,
-                             static_cast<double>(r.num_keypoints)};
+                             static_cast<double>(r.num_keypoints),
+                             r.median_disp_px,
+                             static_cast<double>(r.num_verified)};
     for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) v[8 + 4 * i + j] = r.T_world_cam(i, j);
+        for (int j = 0; j < 4; ++j) v[10 + 4 * i + j] = r.T_world_cam(i, j);
     }
     h.last_status = r.status;
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "kp=%d matches=%d points=%d inliers=%d updated=%d kf=%d %.1fms | %s",
-                        r.num_keypoints, r.num_matches, r.num_points, r.num_inliers,
-                        r.pose_updated, r.is_keyframe, r.time_ms, r.status.c_str());
+                        "kp=%d matches=%d verified=%d median=%.1fpx points=%d inliers=%d "
+                        "updated=%d kf=%d %.1fms | %s",
+                        r.num_keypoints, r.num_matches, r.num_verified, r.median_disp_px,
+                        r.num_points, r.num_inliers, r.pose_updated, r.is_keyframe, r.time_ms,
+                        r.status.c_str());
     jdoubleArray out = env->NewDoubleArray(kResultSize);
     if (out) env->SetDoubleArrayRegion(out, 0, kResultSize, v);
     return out;
@@ -101,7 +114,7 @@ JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativePr
             return nullptr;
         }
         Handle& h = *toHandle(handle);
-        return pack(env, h, h.vo.process(gray));
+        return pack(env, h, h.process(gray));
     } catch (const std::exception& e) {
         throwJava(env, e.what());
         return nullptr;
@@ -117,11 +130,25 @@ JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativePr
     try {
         const cv::Mat gray(height, width, CV_8UC1, pixels, static_cast<size_t>(rowStride));
         Handle& h = *toHandle(handle);
-        out = pack(env, h, h.vo.process(gray));
+        out = pack(env, h, h.process(gray));
     } catch (const std::exception& e) {
         throwJava(env, e.what());
     }
     env->ReleaseByteArrayElements(data, pixels, JNI_ABORT);
+    return out;
+}
+
+// Preview of the last frame: [width, height, ARGB_8888 pixels...], or null.
+JNIEXPORT jintArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativePreview(
+    JNIEnv* env, jobject, jlong handle) {
+    const cv::Mat& img = toHandle(handle)->preview;
+    if (img.empty() || img.type() != CV_8UC4 || !img.isContinuous()) return nullptr;
+    const jsize count = static_cast<jsize>(img.total());
+    jintArray out = env->NewIntArray(2 + count);
+    if (!out) return nullptr;
+    const jint size[2] = {img.cols, img.rows};
+    env->SetIntArrayRegion(out, 0, 2, size);
+    env->SetIntArrayRegion(out, 2, count, reinterpret_cast<const jint*>(img.data));
     return out;
 }
 
