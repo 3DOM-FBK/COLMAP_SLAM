@@ -82,7 +82,7 @@ extern "C" {
 JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
     JNIEnv* env, jobject, jdouble fx, jdouble fy, jdouble cx, jdouble cy, jdouble k1, jdouble k2,
     jdouble p1, jdouble p2, jint width, jint height, jint numFeatures, jdouble scale,
-    jint calibKeyframes, jboolean motionCheck) {
+    jint calibKeyframes, jboolean motionCheck, jint solver, jint windowSize) {
     try {
         cslam::Calibration c;
         c.fx = fx;
@@ -97,6 +97,8 @@ JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
         o.scale = scale;
         o.calib_num_keyframes = calibKeyframes;
         o.motion_check = motionCheck;
+        o.solver = solver == 1 ? cslam::Solver::WindowBa : cslam::Solver::MinSolver;
+        o.window_size = windowSize;
         o.self_calibrate = calibKeyframes >= 3;  // fewer: self-calibration off
         return reinterpret_cast<jlong>(new Handle(c, o));
     } catch (const std::exception& e) {

@@ -43,7 +43,17 @@ struct Calibration {
     int width = 0, height = 0;     // of the images the intrinsics refer to
 };
 
+// Which solver estimates the pose of a tracked keyframe:
+//  - MinSolver: minimal solver only, PnP RANSAC (PoseLib) against the 3D points of the
+//    previous keyframe, which are triangulated from the last two keyframes.
+//  - WindowBa: the same PnP gives the initial pose, then a bundle adjustment over the
+//    last window_size keyframes (poses and 3D points, intrinsics fixed, see window_ba.h)
+//    refines it. 3D points are tracked over several keyframes (a local map).
+enum class Solver { MinSolver = 0, WindowBa = 1 };
+
 struct OdometryOptions {
+    Solver solver = Solver::MinSolver;
+    int window_size = 10;  // WindowBa: keyframes in the window (at least 3)
     double scale = 1.0;  // images are resized by this, intrinsics follow
     // ORB
     int num_features = 1000;

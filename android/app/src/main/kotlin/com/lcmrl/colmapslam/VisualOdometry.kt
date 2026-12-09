@@ -65,6 +65,22 @@ data class FrameResult(
   val z get() = pose[11]
 }
 
+/** Solver that estimates the pose of a tracked keyframe. */
+enum class Solver(val id: Int, val label: String, val shortLabel: String) {
+  /** PnP (minimal solver, PoseLib) against the points of the previous keyframe only. */
+  MIN_SOLVER(0, "min_solver", "MS"),
+
+  /** PnP, then bundle adjustment over the last keyframes (poses and points). */
+  WINDOW_BA(1, "window_ba", "BA"),
+  ;
+
+  fun next() = entries[(ordinal + 1) % entries.size]
+
+  companion object {
+    fun fromLabel(label: String?) = entries.firstOrNull { it.label == label } ?: MIN_SOLVER
+  }
+}
+
 /**
  * Monocular visual odometry with ORB features (native, OpenCV + PoseLib).
  * Not thread safe: call from one thread at a time.
@@ -80,13 +96,16 @@ class VisualOdometry(
   motionCheck: Boolean = true,
   /** Fills [FrameResult.preview]. */
   private val withPreview: Boolean = true,
+  /** [Solver.WINDOW_BA]: number of keyframes in the sliding window. */
+  solver: Solver = Solver.MIN_SOLVER,
+  windowSize: Int = 10,
 ) : AutoCloseable {
 
   private var handle: Long = nativeCreate(
     calibration.fx, calibration.fy, calibration.cx, calibration.cy,
     calibration.k1, calibration.k2, calibration.p1, calibration.p2,
     calibration.width, calibration.height, numFeatures, scale, calibKeyframes,
-    motionCheck,
+    motionCheck, solver.id, windowSize,
   )
 
   /** Processes an image file (any format OpenCV reads), read as grayscale. */
@@ -139,7 +158,7 @@ class VisualOdometry(
     fx: Double, fy: Double, cx: Double, cy: Double,
     k1: Double, k2: Double, p1: Double, p2: Double,
     width: Int, height: Int, numFeatures: Int, scale: Double, calibKeyframes: Int,
-    motionCheck: Boolean,
+    motionCheck: Boolean, solver: Int, windowSize: Int,
   ): Long
 
   private external fun nativeDestroy(handle: Long)

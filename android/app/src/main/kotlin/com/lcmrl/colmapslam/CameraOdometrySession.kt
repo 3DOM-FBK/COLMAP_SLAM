@@ -61,8 +61,9 @@ class CameraOdometrySession(
   calibration: Calibration,
   private val onResult: (frame: Int, result: FrameResult) -> Unit,
   private val onError: (String) -> Unit,
+  solver: Solver = Solver.MIN_SOLVER,
 ) {
-  private val vo = VisualOdometry(calibration, numFeatures = 1000)
+  private val vo = VisualOdometry(calibration, numFeatures = 1000, solver = solver)
   private val worker = Executors.newSingleThreadExecutor()
   private val busy = AtomicBoolean(false)
   private val cameraThread = HandlerThread("camera").apply { start() }

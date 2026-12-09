@@ -1,12 +1,15 @@
 #include "mono_odometry.h"
 
 #include "focal_calibration.h"
+#include "window_ba.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 
 #include <PoseLib/poselib.h>
 #include <opencv2/calib3d.hpp>
@@ -48,7 +51,21 @@ struct Frame {
     // this frame in the bundle adjustment window (-1: not in it).
     std::vector<int> pt_id;
     int slot = -1;
+    // Solver::WindowBa: id of the map point of each keypoint (-1: none) and of this frame.
+    std::vector<int> wid;
+    int uid = -1;
     cv::Matx44d T_cw = cv::Matx44d::eye();
+};
+
+// Solver::WindowBa: a keyframe of the window with its observations (normalized coordinates).
+struct WinObs {
+    int id;
+    double x, y;
+};
+struct WinFrame {
+    int uid;
+    cv::Matx44d T_cw;
+    std::vector<WinObs> obs;
 };
 
 }  // namespace
@@ -84,6 +101,7 @@ struct MonoOdometry::Impl {
         f.has3d.assign(n, 0);
         f.pt3d.resize(n);
         f.pt_id.assign(n, -1);
+        f.wid.assign(n, -1);
         if (n > 0) {
             std::vector<cv::Point2f> raw(n);
             for (std::size_t i = 0; i < n; ++i) raw[i] = f.kp[i].pt;
@@ -161,6 +179,13 @@ struct MonoOdometry::Impl {
                 recordObservation(b.slot, id, b.kp[m.trainIdx].pt);
                 recordObservation(a.slot, id, a.kp[m.queryIdx].pt);
             }
+            if (windowMode()) {
+                const int id = next_wid++;
+                wlandmarks[id] = b.pt3d[m.trainIdx];
+                b.wid[m.trainIdx] = id;
+                recordWin(b.uid, id, b.norm[m.trainIdx]);
+                recordWin(a.uid, id, a.norm[m.queryIdx]);
+            }
             ++count;
         }
         return count;
@@ -213,6 +238,13 @@ struct MonoOdometry::Impl {
             ref_frame->slot = 0;
             cur.slot = 1;
             ba_T = {ref.T_cw, cur.T_cw};
+        }
+        if (windowMode()) {
+            clearWindowMap();
+            ref_frame->uid = next_uid++;
+            cur.uid = next_uid++;
+            window.push_back({ref_frame->uid, ref.T_cw, {}});
+            window.push_back({cur.uid, cur.T_cw, {}});
         }
         const int count = triangulate(ref, cur, ms, sel, opt.init_min_tri_angle_deg);
         if (count < opt.init_min_points) {
@@ -438,6 +470,7 @@ struct MonoOdometry::Impl {
                 // Start a new map from the last known pose (new arbitrary scale).
                 initialized = false;
                 prev_frame.reset();
+                clearWindowMap();
                 pose_n1 = pose_n2 = std::nullopt;
                 startReference(std::move(cur));
                 r.status = "tracking lost, re-initializing";
@@ -458,6 +491,11 @@ struct MonoOdometry::Impl {
             ba_T.push_back(cur.T_cw);
         }
 
+        if (windowMode() && r.pose_updated) {
+            cur.uid = next_uid++;
+            window.push_back({cur.uid, cur.T_cw, {}});
+        }
+
         // Points for the next frame: PnP inliers keep their 3D point (consistent
         // scale), everything else is triangulated from (prev, cur).
         std::vector<int> fresh;
@@ -466,6 +504,10 @@ struct MonoOdometry::Impl {
             if (pnp.inlier[i] && prev.has3d[q]) {
                 cur.pt3d[t] = prev.pt3d[q];
                 cur.has3d[t] = 1;
+                if (windowMode() && prev.wid[q] >= 0 && wlandmarks.count(prev.wid[q])) {
+                    cur.wid[t] = prev.wid[q];  // same map point, one more observation
+                    recordWin(cur.uid, prev.wid[q], cur.norm[t]);
+                }
                 if (ba_recording && prev.pt_id[q] >= 0) {  // same tie point, one more observation
                     cur.pt_id[t] = prev.pt_id[q];
                     recordObservation(cur.slot, prev.pt_id[q], cur.kp[t].pt);
@@ -475,12 +517,92 @@ struct MonoOdometry::Impl {
             }
         }
         triangulate(prev, cur, ms, fresh, opt.tri_min_angle_deg);
+        if (windowMode() && r.pose_updated) windowAdjust(cur, r);
 
         last_T_cw = cur.T_cw;
         prev_frame = std::make_unique<Frame>(std::move(cur));
 
         if (ba_recording && static_cast<int>(ba_T.size()) >= opt.calib_num_keyframes) {
             selfCalibrate(r);
+        }
+    }
+
+    // ------------------------------------------------ Solver::WindowBa --
+    bool windowMode() const { return opt.solver == Solver::WindowBa; }
+
+    void clearWindowMap() {
+        window.clear();
+        wlandmarks.clear();
+    }
+
+    void recordWin(int uid, int id, const cv::Point2f& n) {
+        if (uid < 0) return;
+        for (auto it = window.rbegin(); it != window.rend(); ++it) {
+            if (it->uid == uid) {
+                it->obs.push_back({id, n.x, n.y});
+                return;
+            }
+        }
+    }
+
+    // Bundle adjustment of the last window_size keyframes (poses and map points, fixed
+    // intrinsics, the two oldest poses fixed). The refined pose of `cur` replaces the PnP
+    // one and the 3D points of `cur` are updated. If the adjustment fails the PnP pose stays.
+    void windowAdjust(Frame& cur, FrameResult& r) {
+        const std::size_t max_frames = static_cast<std::size_t>(std::max(opt.window_size, 3));
+        while (window.size() > max_frames) window.pop_front();
+        if (window.size() < 3 || window.back().uid != cur.uid) return;
+
+        std::unordered_map<int, int> count;  // observations of each map point in the window
+        for (const auto& f : window) {
+            for (const auto& o : f.obs) ++count[o.id];
+        }
+        for (auto it = wlandmarks.begin(); it != wlandmarks.end();) {  // forget what left
+            it = count.count(it->first) ? std::next(it) : wlandmarks.erase(it);
+        }
+
+        WindowInput in;
+        in.focal = focal;
+        in.num_fixed = 2;
+        std::unordered_map<int, int> index;
+        std::vector<int> ids;
+        for (const auto& [id, c] : count) {
+            const auto lm = wlandmarks.find(id);
+            if (c < 2 || lm == wlandmarks.end()) continue;
+            index[id] = static_cast<int>(in.points.size());
+            in.points.push_back(lm->second);
+            ids.push_back(id);
+        }
+        if (in.points.size() < 20) return;
+        for (std::size_t k = 0; k < window.size(); ++k) {
+            in.T_cw.push_back(window[k].T_cw);
+            for (const auto& o : window[k].obs) {
+                const auto it = index.find(o.id);
+                if (it != index.end()) {
+                    in.observations.push_back({static_cast<int>(k), it->second, o.x, o.y});
+                }
+            }
+        }
+        const WindowResult res = solveWindow(in);
+        if (!res.ok || !(res.rmse_after < 5.0)) return;
+
+        for (std::size_t k = 0; k < window.size(); ++k) window[k].T_cw = res.T_cw[k];
+        for (std::size_t j = 0; j < ids.size(); ++j) wlandmarks[ids[j]] = res.points[j];
+        cur.T_cw = window.back().T_cw;
+        pose_n1 = cur.T_cw.inv();
+        for (std::size_t i = 0; i < cur.kp.size(); ++i) {
+            if (cur.wid[i] < 0) continue;
+            const auto it = wlandmarks.find(cur.wid[i]);
+            if (it == wlandmarks.end()) continue;
+            cur.pt3d[i] = it->second;
+            cur.has3d[i] = 1;
+        }
+        if (r.status == "tracking") {
+            char text[120];
+            std::snprintf(text, sizeof text, "tracking (window BA: %d frames, %d pts, RMSE %.2f -> %.2f px)",
+                          static_cast<int>(window.size()), static_cast<int>(ids.size()),
+                          res.rmse_before, res.rmse_after);
+            r.status = text;
         }
     }
 
@@ -555,6 +677,7 @@ struct MonoOdometry::Impl {
         kf_frame.reset();
         ref_age = 0;
         lost_frames = 0;
+        clearWindowMap();
     }
 
     void reset() {
@@ -586,6 +709,11 @@ struct MonoOdometry::Impl {
     std::vector<cv::Point3d> ba_landmarks;
     std::vector<BaObservation> ba_obs;
     int img_w = 0, img_h = 0;  // processed image size
+
+    // Solver::WindowBa: the last keyframes with their observations, and the map points.
+    std::deque<WinFrame> window;
+    std::unordered_map<int, cv::Point3d> wlandmarks;
+    int next_wid = 0, next_uid = 0;
 };
 
 MonoOdometry::MonoOdometry(const Calibration& calibration, const OdometryOptions& options)
