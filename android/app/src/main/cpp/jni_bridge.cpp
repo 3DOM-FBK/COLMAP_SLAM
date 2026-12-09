@@ -12,6 +12,7 @@
 #include <android/log.h>
 #include <opencv2/imgcodecs.hpp>
 
+#include "colmap_ba_check.h"
 #include "mono_odometry.h"
 #include "preview.h"
 #include "trajectory_eval.h"
@@ -185,6 +186,18 @@ JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_TrajectoryEvaluator_nat
     jdoubleArray out = env->NewDoubleArray(7);
     if (out) env->SetDoubleArrayRegion(out, 0, 7, v);
     return out;
+}
+
+// Self-calibration BA against a COLMAP text model, see colmap_ba_check.h.
+JNIEXPORT jstring JNICALL Java_com_lcmrl_colmapslam_CalibrationCheck_nativeRun(
+    JNIEnv* env, jobject, jstring dir, jdouble f0, jdouble k1, jdouble k2, jdouble noise,
+    jboolean refineDistortion) {
+    const char* d = env->GetStringUTFChars(dir, nullptr);
+    const std::string path(d);
+    env->ReleaseStringUTFChars(dir, d);
+    const std::string report =
+        cslam::runColmapBaCheck(path, f0, k1, k2, noise, refineDistortion == JNI_TRUE);
+    return env->NewStringUTF(report.c_str());
 }
 
 JNIEXPORT jstring JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeLastStatus(

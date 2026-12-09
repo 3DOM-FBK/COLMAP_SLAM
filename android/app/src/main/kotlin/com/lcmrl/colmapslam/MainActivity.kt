@@ -69,6 +69,29 @@ class MainActivity : ComponentActivity() {
     val datasetDir = File(getExternalFilesDir(null), "dataset").apply { mkdirs() }
     // adb shell am start -n com.lcmrl.colmapslam/.MainActivity --ez autorun true
     val autorun = intent.getBooleanExtra("autorun", false)
+    // adb shell am start -n com.lcmrl.colmapslam/.MainActivity --ez ba_check true
+    // Self-calibration BA against the COLMAP text model in <external files dir>/colmap/
+    // (cameras.txt, images.txt, points3D.txt). Report in logcat, tag BACheck.
+    if (intent.getBooleanExtra("ba_check", false)) {
+      val colmapDir = File(getExternalFilesDir(null), "colmap").path
+      Thread {
+        val runs = listOf(
+          Triple(6000.0, 0.0, "pinhole only, f0 6000") to false,
+          Triple(6000.0, 0.0, "radial k1 k2, f0 6000") to true,
+          Triple(3500.0, 0.0, "radial k1 k2, f0 3500") to true,
+        )
+        for ((cfg, distortion) in runs) {
+          for (noise in listOf(0.0, 1.0)) {
+            val report = runCatching {
+              CalibrationCheck.run(colmapDir, cfg.first, cfg.second, 0.0, noise, distortion)
+            }.getOrElse { "error: ${it.message}" }
+            Log.i("BACheck", "== ${cfg.third}, noise $noise ==")
+            report.lines().forEach { Log.i("BACheck", it) }
+          }
+        }
+        Log.i("BACheck", "DONE")
+      }.start()
+    }
     setContent {
       MaterialTheme {
         OdometryScreen(datasetDir, autorun)

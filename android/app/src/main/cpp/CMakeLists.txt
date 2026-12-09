@@ -84,6 +84,7 @@ endif()
 add_library(cslam_vo SHARED
   mono_odometry.cpp
   focal_calibration.cpp
+  colmap_ba_check.cpp
   preview.cpp
   trajectory_eval.cpp
   jni_bridge.cpp)

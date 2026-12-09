@@ -495,17 +495,17 @@ struct MonoOdometry::Impl {
         ba_obs.clear();
     }
 
-    // Pinhole with fx = fy = f, principal point at the image centre, no distortion.
-    void setIntrinsics(double f) {
+    // fx = fy = f, principal point at the image centre, radial distortion k1, k2 only.
+    void setIntrinsics(double f, double k1, double k2) {
         calib.fx = calib.fy = f;
         calib.cx = img_w / 2.0;
         calib.cy = img_h / 2.0;
-        calib.dist = {0, 0, 0, 0};
+        calib.dist = {k1, k2, 0, 0};
         calib.width = img_w;
         calib.height = img_h;
         focal = f;
         K = (cv::Mat_<double>(3, 3) << f, 0, calib.cx, 0, f, calib.cy, 0, 0, 1);
-        distCoeffs = cv::Mat::zeros(1, 4, CV_64F);
+        distCoeffs = (cv::Mat_<double>(1, 4) << k1, k2, 0, 0);
     }
 
     // Bundle adjustment of the recorded window (poses, tie points, focal length). If it
@@ -518,6 +518,9 @@ struct MonoOdometry::Impl {
         in.points = ba_landmarks;
         in.observations = ba_obs;
         in.focal0 = focal;
+        in.k1_0 = calib.dist[0];
+        in.k2_0 = calib.dist[1];
+        in.refine_distortion = opt.calib_distortion;
         in.cx = img_w / 2.0;
         in.cy = img_h / 2.0;
         const BaResult res = refineFocal(in);
@@ -529,9 +532,10 @@ struct MonoOdometry::Impl {
         char text[200];
         if (res.ok && res.rmse_after < 5.0) {
             std::snprintf(text, sizeof text,
-                          "self-calibration: f %.1f -> %.1f px (RMSE %.2f -> %.2f px, %d pts), restarting",
-                          focal, res.focal, res.rmse_before, res.rmse_after, res.num_points);
-            setIntrinsics(res.focal);
+                          "self-calibration: f %.1f -> %.1f px, k1 %.4f k2 %.4f (RMSE %.2f -> %.2f px, %d pts), restarting",
+                          focal, res.focal, res.k1, res.k2, res.rmse_before, res.rmse_after,
+                          res.num_points);
+            setIntrinsics(res.focal, res.k1, res.k2);
             restart();
             r.calibration_updated = true;
         } else {

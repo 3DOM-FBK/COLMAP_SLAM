@@ -13,12 +13,13 @@ namespace cslam {
 
 namespace {
 
-// Residual of one observation. pose = [angle-axis (3), translation (3)] world -> camera.
+// Residual of one observation. pose = [angle-axis (3), translation (3)] world -> camera,
+// intr = [f, k1, k2].
 struct ReprojectionError {
     ReprojectionError(double u, double v, double cx, double cy) : u_(u), v_(v), cx_(cx), cy_(cy) {}
 
     template <typename T>
-    bool operator()(const T* pose, const T* point, const T* focal, T* residual) const {
+    bool operator()(const T* pose, const T* point, const T* intr, T* residual) const {
         T p[3];
         ceres::AngleAxisRotatePoint(pose, point, p);
         p[0] += pose[3];
@@ -26,8 +27,11 @@ struct ReprojectionError {
         p[2] += pose[5];
         T z = p[2];
         if (z < T(1e-6)) z = T(1e-6);  // behind the camera: keep the residual finite
-        residual[0] = focal[0] * p[0] / z + T(cx_) - T(u_);
-        residual[1] = focal[0] * p[1] / z + T(cy_) - T(v_);
+        const T x = p[0] / z, y = p[1] / z;
+        const T r2 = x * x + y * y;
+        const T d = T(1) + intr[1] * r2 + intr[2] * r2 * r2;
+        residual[0] = intr[0] * x * d + T(cx_) - T(u_);
+        residual[1] = intr[0] * y * d + T(cy_) - T(v_);
         return true;
     }
 
@@ -36,7 +40,7 @@ struct ReprojectionError {
 
 double reprojectionRmse(const std::vector<std::array<double, 6>>& poses,
                         const std::vector<std::array<double, 3>>& points,
-                        const std::vector<BaObservation>& obs, double focal, double cx,
+                        const std::vector<BaObservation>& obs, const double* intr, double cx,
                         double cy) {
     double sum = 0;
     for (const auto& o : obs) {
@@ -47,8 +51,11 @@ double reprojectionRmse(const std::vector<std::array<double, 6>>& poses,
         p[1] += pose[4];
         p[2] += pose[5];
         const double z = std::max(p[2], 1e-6);
-        const double du = focal * p[0] / z + cx - o.u;
-        const double dv = focal * p[1] / z + cy - o.v;
+        const double x = p[0] / z, y = p[1] / z;
+        const double r2 = x * x + y * y;
+        const double d = 1.0 + intr[1] * r2 + intr[2] * r2 * r2;
+        const double du = intr[0] * x * d + cx - o.u;
+        const double dv = intr[0] * y * d + cy - o.v;
         sum += du * du + dv * dv;
     }
     return obs.empty() ? 0.0 : std::sqrt(sum / (2.0 * obs.size()));
@@ -59,6 +66,8 @@ double reprojectionRmse(const std::vector<std::array<double, 6>>& poses,
 BaResult refineFocal(const BaInput& in) {
     BaResult res;
     res.focal = in.focal0;
+    res.k1 = in.k1_0;
+    res.k2 = in.k2_0;
     if (in.T_cw.size() < 2 || in.focal0 <= 0) {
         res.message = "need at least 2 frames and a focal length";
         return res;
@@ -98,23 +107,30 @@ BaResult refineFocal(const BaInput& in) {
         poses[k] = {rvec[0], rvec[1], rvec[2], in.T_cw[k](0, 3), in.T_cw[k](1, 3),
                     in.T_cw[k](2, 3)};
     }
-    double focal = in.focal0;
-    res.rmse_before = reprojectionRmse(poses, points, obs, focal, in.cx, in.cy);
+    double intr[3] = {in.focal0, in.k1_0, in.k2_0};
+    res.rmse_before = reprojectionRmse(poses, points, obs, intr, in.cx, in.cy);
 
     ceres::Problem problem;
     for (const auto& o : obs) {
         problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<ReprojectionError, 2, 6, 3, 1>(
+            new ceres::AutoDiffCostFunction<ReprojectionError, 2, 6, 3, 3>(
                 new ReprojectionError(o.u, o.v, in.cx, in.cy)),
-            new ceres::HuberLoss(2.0), poses[o.frame].data(), points[o.point].data(), &focal);
+            new ceres::HuberLoss(2.0), poses[o.frame].data(), points[o.point].data(), intr);
     }
     problem.SetParameterBlockConstant(poses[0].data());
-    problem.SetParameterLowerBound(&focal, 0, 0.2 * in.focal0);
-    problem.SetParameterUpperBound(&focal, 0, 5.0 * in.focal0);
+    problem.SetParameterLowerBound(intr, 0, 0.2 * in.focal0);
+    problem.SetParameterUpperBound(intr, 0, 5.0 * in.focal0);
+    for (int i = 1; i <= 2; ++i) {
+        problem.SetParameterLowerBound(intr, i, -1.5);
+        problem.SetParameterUpperBound(intr, i, 1.5);
+    }
+    if (!in.refine_distortion) {
+        problem.SetManifold(intr, new ceres::SubsetManifold(3, std::vector<int>{1, 2}));
+    }
 
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::DENSE_SCHUR;
-    options.max_num_iterations = 50;
+    options.max_num_iterations = 100;
     options.num_threads = 1;
     options.logging_type = ceres::SILENT;
     ceres::Solver::Summary summary;
@@ -125,8 +141,10 @@ BaResult refineFocal(const BaInput& in) {
         res.message = "solver failed: " + summary.message;
         return res;
     }
-    res.focal = focal;
-    res.rmse_after = reprojectionRmse(poses, points, obs, focal, in.cx, in.cy);
+    res.focal = intr[0];
+    res.k1 = intr[1];
+    res.k2 = intr[2];
+    res.rmse_after = reprojectionRmse(poses, points, obs, intr, in.cx, in.cy);
     res.ok = true;
     res.message = summary.message;
     return res;

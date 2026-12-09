@@ -73,6 +73,7 @@ struct OdometryOptions {
     double cv_max_translation = 0.7;  // fraction of the predicted step length
     // focal length self-calibration by bundle adjustment
     bool self_calibrate = true;
+    bool calib_distortion = true;  // also refine the radial distortion k1, k2
     int calib_num_keyframes = 10;  // keyframes used (the initialization pair counts as 2)
     // keyframe gate
     double kf_min_median_px = 10.0;  // median verified keypoint displacement (processed image px)
