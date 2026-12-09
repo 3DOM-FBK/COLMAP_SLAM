@@ -1,10 +1,15 @@
 package com.lcmrl.colmapslam
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,9 +29,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -34,16 +41,18 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Runs the monocular ORB visual odometry on an image sequence stored on the device:
+ * Monocular ORB visual odometry, two ways to run it:
  *
- *   <app external files dir>/dataset/  png or jpg images, processed in name order
- *   <app external files dir>/dataset/calibration.txt  (optional)
+ *  - "Run simulator": on an image sequence stored on the device
+ *      <app external files dir>/dataset/  png or jpg images, processed in name order
+ *      <app external files dir>/dataset/calibration.txt  (optional): one line
+ *      "fx fy cx cy k1 k2 p1 p2" (OPENCV model, pixels of the original images).
+ *      Without it, the EuRoC cam0 calibration is used.
+ *  - "Run": on the embedded (back) camera. The CARLA calibration is updated first with
+ *    the camera frame size, the focal length and the principal point, see
+ *    [CameraCalibrator], and saved as <app external files dir>/camera_calibration.txt.
  *
- * On the device the external files dir is
- * /sdcard/Android/data/com.lcmrl.colmapslam/files
- *
- * calibration.txt: one line "fx fy cx cy k1 k2 p1 p2" (OPENCV model, pixels of the
- * original images). Without it, the EuRoC cam0 calibration is used.
+ * On the device the external files dir is /sdcard/Android/data/com.lcmrl.colmapslam/files
  */
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,41 +79,108 @@ private fun loadCalibration(dir: File, imageWidth: Int, imageHeight: Int): Calib
   return Calibration(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], imageWidth, imageHeight)
 }
 
+private fun frameInfo(prefix: String, r: FrameResult) =
+  "$prefix  ${"%.0f".format(r.timeMs)} ms  kp ${r.numKeypoints}  " +
+    "matches ${r.numMatches}  inliers ${r.numInliers}  ${r.status}" +
+    if (r.isKeyframe) "  [KF]" else ""
+
 @Composable
 private fun OdometryScreen(datasetDir: File) {
+  val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val trajectory = remember { mutableStateListOf<Offset>() } // (x, z): top view
-  var job by remember { mutableStateOf<Job?>(null) }
-  var status by remember { mutableStateOf("Put images in ${datasetDir.path}") }
+  var running by remember { mutableStateOf(false) }
+  var stopAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+  var status by remember { mutableStateOf("Choose Run simulator or Run (camera)") }
   var info by remember { mutableStateOf("") }
+
+  fun finish(message: String) {
+    running = false
+    stopAction = null
+    status = message
+  }
+
+  fun startSimulator() {
+    trajectory.clear()
+    running = true
+    val job = scope.launch(Dispatchers.Default) {
+      try {
+        runSequence(
+          datasetDir,
+          onStatus = { s -> withContext(Dispatchers.Main) { status = s } },
+          onFrame = { i, n, r ->
+            withContext(Dispatchers.Main) {
+              if (r.initialized) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
+              info = frameInfo("frame $i/$n", r)
+            }
+          },
+        )
+      } finally {
+        withContext(NonCancellable + Dispatchers.Main) {
+          running = false
+          stopAction = null
+        }
+      }
+    }
+    stopAction = { job.cancel() }
+  }
+
+  fun startCamera() {
+    trajectory.clear()
+    running = true
+    scope.launch {
+      try {
+        status = "Preparing camera calibration..."
+        val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
+        val calibration = CameraCalibrator.calibrate(context, camera)
+        status = "${calibration.description}\nSaved to ${calibration.file.path}"
+        val session = CameraOdometrySession(
+          context, camera, calibration.calibration,
+          onResult = { i, r ->
+            scope.launch(Dispatchers.Main) {
+              if (r.initialized) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
+              info = frameInfo("frame $i", r)
+            }
+          },
+          onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
+        )
+        session.start()
+        stopAction = {
+          scope.launch(Dispatchers.Default) {
+            session.stop()
+            withContext(Dispatchers.Main) { finish("Camera stopped") }
+          }
+        }
+      } catch (e: Exception) {
+        finish("Error: ${e.message}")
+      }
+    }
+  }
+
+  val cameraPermission = rememberLauncherForActivityResult(
+    ActivityResultContracts.RequestPermission(),
+  ) { granted ->
+    if (granted) startCamera() else status = "Camera permission denied"
+  }
 
   Column(Modifier.fillMaxSize().statusBarsPadding().padding(16.dp)) {
     Text("Monocular ORB visual odometry", style = MaterialTheme.typography.titleLarge)
     Text(status, style = MaterialTheme.typography.bodyMedium)
     Text(info, style = MaterialTheme.typography.bodySmall)
-    Row(Modifier.padding(vertical = 8.dp)) {
+    Row(
+      Modifier.padding(vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Button(enabled = !running, onClick = { startSimulator() }) { Text("Run simulator") }
       Button(
-        enabled = job?.isActive != true,
+        enabled = !running,
         onClick = {
-          trajectory.clear()
-          job = scope.launch(Dispatchers.Default) {
-            runSequence(datasetDir, onStatus = { s -> withContext(Dispatchers.Main) { status = s } },
-              onFrame = { i, n, r ->
-                withContext(Dispatchers.Main) {
-                  if (r.initialized) trajectory.add(Offset(r.x.toFloat(), r.z.toFloat()))
-                  info = "frame $i/$n  ${"%.0f".format(r.timeMs)} ms  kp ${r.numKeypoints}  " +
-                    "matches ${r.numMatches}  inliers ${r.numInliers}  ${r.status}" +
-                    if (r.isKeyframe) "  [KF]" else ""
-                }
-              })
-          }
+          val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+          if (granted) startCamera() else cameraPermission.launch(Manifest.permission.CAMERA)
         },
       ) { Text("Run") }
-      Button(
-        enabled = job?.isActive == true,
-        onClick = { job?.cancel() },
-        modifier = Modifier.padding(start = 8.dp),
-      ) { Text("Stop") }
+      Button(enabled = running, onClick = { stopAction?.invoke() }) { Text("Stop") }
     }
     TrajectoryView(trajectory, Modifier.fillMaxWidth().weight(1f))
   }
