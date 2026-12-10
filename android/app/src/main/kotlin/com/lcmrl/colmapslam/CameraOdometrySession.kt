@@ -65,10 +65,14 @@ class CameraOdometrySession(
   settings: RunSettings = RunSettings(),
   /** ONNX model for [FeatureType.ALIKED]. The camera mode has no IMU input (yet). */
   alikedModel: File? = null,
+  /** Records the keyframes for [calibrate] (the intrinsics are never changed during a run). */
+  calibrationMode: Boolean = false,
+  /** Called on the processing thread with the pixels of each frame the keyframe gate selected. */
+  private val onKeyframe: ((GrayFrame) -> Unit)? = null,
 ) {
   private val vo = VisualOdometry(
     calibration, numFeatures = settings.numFeatures, solver = settings.solver,
-    windowSize = settings.windowSize,
+    windowSize = settings.windowSize, calibKeyframes = if (calibrationMode) 2000 else 0,
   )
   private val extractor: AlikedExtractor? =
     if (settings.features == FeatureType.ALIKED && alikedModel != null) {
@@ -82,6 +86,9 @@ class CameraOdometrySession(
   private val handler = Handler(cameraThread.looper)
 
   @Volatile private var closed = false
+
+  /** Frames are dropped while paused (the odometry state stays as it is). */
+  @Volatile var paused = false
   private var device: CameraDevice? = null
   private var session: CameraCaptureSession? = null
   private var reader: ImageReader? = null
@@ -120,7 +127,7 @@ class CameraOdometrySession(
     imageReader.setOnImageAvailableListener({ r ->
       val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
       try {
-        if (closed || !busy.compareAndSet(false, true)) return@setOnImageAvailableListener
+        if (closed || paused || !busy.compareAndSet(false, true)) return@setOnImageAvailableListener
         // Plane 0 of YUV_420_888 is the grayscale (Y) image.
         val plane = image.planes[0]
         val stride = plane.rowStride
@@ -136,6 +143,7 @@ class CameraOdometrySession(
               } else {
                 vo.processGray(pixels, w, h, stride)
               }
+              if (r.isKeyframe) onKeyframe?.invoke(GrayFrame(pixels, w, h, stride))
               onResult(++frameCount, r)
             }
           } catch (e: Exception) {
@@ -165,6 +173,14 @@ class CameraOdometrySession(
       }
     }, handler)
   }
+
+  /**
+   * Calibration by bundle adjustment of the keyframes recorded so far (needs `calibrationMode`).
+   * Runs on the processing thread after the frame in progress, blocks until done: call it off the
+   * main thread, after [paused] = true.
+   */
+  fun calibrate(apply: Boolean = false): CalibrationEstimate =
+    worker.submit<CalibrationEstimate> { vo.calibrate(apply) }.get()
 
   /** Blocks for up to a couple of seconds: call it off the main thread. */
   fun stop() {

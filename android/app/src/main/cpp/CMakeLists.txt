@@ -88,6 +88,7 @@ add_library(cslam_vo SHARED
   window_ba.cpp
   pose_filter.cpp
   imu.cpp
+  calibration_sfm.cpp
   vi_window_ba.cpp
   preview.cpp
   trajectory_eval.cpp

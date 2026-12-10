@@ -843,6 +843,54 @@ struct MonoOdometry::Impl {
         r.status = text;
     }
 
+    // Bundle adjustment of the recorded keyframes (see MonoOdometry::calibrate).
+    CalibrationEstimate calibrateIntrinsics(bool apply) {
+        CalibrationEstimate e;
+        e.focal = focal;
+        e.k1 = calib.dist[0];
+        e.k2 = calib.dist[1];
+        e.cx = img_w / 2.0;
+        e.cy = img_h / 2.0;
+        e.num_keyframes = static_cast<int>(ba_T.size());
+        if (ba_T.size() < 8) {
+            e.message = "too few keyframes (" + std::to_string(ba_T.size()) + ")";
+            return e;
+        }
+        BaInput in;
+        in.T_cw = ba_T;
+        in.points = ba_landmarks;
+        in.observations = ba_obs;
+        in.focal0 = focal;
+        in.k1_0 = calib.dist[0];
+        in.k2_0 = calib.dist[1];
+        in.refine_distortion = true;
+        in.cx = e.cx;
+        in.cy = e.cy;
+        const BaResult res = refineFocal(in);
+        e.num_points = res.num_points;
+        e.num_observations = res.num_observations;
+        e.iterations = res.iterations;
+        e.rmse_before = res.rmse_before;
+        e.rmse_after = res.rmse_after;
+        e.message = res.message;
+        if (res.ok && res.rmse_after < 5.0) {
+            e.ok = true;
+            e.focal = res.focal;
+            e.k1 = res.k1;
+            e.k2 = res.k2;
+        } else if (res.ok) {
+            e.message = "reprojection error too large";
+        }
+        if (e.ok && apply) {
+            // Next round: new intrinsics, the tracking and the recording start again.
+            setIntrinsics(e.focal, e.k1, e.k2);
+            restart();
+            resetWindow();
+            ba_recording = true;
+        }
+        return e;
+    }
+
     // Forget the map and the trajectory, keep the intrinsics.
     void restart() {
         initialized = false;
@@ -920,5 +968,7 @@ FrameResult MonoOdometry::process(const cv::Mat& gray, double timestamp,
 void MonoOdometry::addImu(const ImuSample& sample) { impl_->addImu(sample); }
 
 void MonoOdometry::reset() { impl_->reset(); }
+
+CalibrationEstimate MonoOdometry::calibrate(bool apply) { return impl_->calibrateIntrinsics(apply); }
 
 }  // namespace cslam

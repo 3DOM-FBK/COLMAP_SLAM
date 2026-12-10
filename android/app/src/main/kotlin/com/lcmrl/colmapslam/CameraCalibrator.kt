@@ -24,24 +24,100 @@ data class CameraInfo(
   val sensorWidthMm: Double?,
 )
 
-data class CalibrationResult(val calibration: Calibration, val description: String, val file: File)
+/** [fromUser]: the calibration comes from the user's calibration file, else it is the default guess. */
+data class CalibrationResult(
+  val calibration: Calibration,
+  val description: String,
+  val fromUser: Boolean = false,
+)
 
 /**
- * Builds the calibration of the embedded camera from the CARLA defaults:
+ * Camera intrinsics of the embedded camera. The odometry always runs with fixed internals, taken
+ * from the user's calibration file <external files dir>/camera_intrinsics.txt (written by the
+ * calibration of the start window, or copied there by hand):
+ *   one data line "width height fx fy cx cy k1 k2 p1 p2" (OPENCV model, pixels of that size),
+ *   lines starting with # are comments.
+ * Without that file a default guess is used, see [defaultFor].
+ *
+ * The default guess is built from the CARLA defaults:
  *  - image size: the size of the frames coming from the camera,
  *  - focal length: fx = fy = focal_mm * width_px / sensor_width_mm, with the sensor width
  *    from the openMVG camera sensor database (online, cached), else the device's own value,
  *  - principal point: the image centre.
- * Distortion is left at 0 (pinhole). The result is written to camera_calibration.txt.
+ * Distortion is left at 0 (pinhole).
  */
 object CameraCalibrator {
   private const val DATABASE_URL =
     "https://raw.githubusercontent.com/openMVG/openMVG/develop/src/openMVG/exif/" +
       "sensor_width_database/sensor_width_camera_database.txt"
   private const val DATABASE_FILE = "sensor_width_camera_database.txt"
-  const val CALIBRATION_FILE = "camera_calibration.txt"
+  const val USER_FILE = "camera_intrinsics.txt"
 
-  suspend fun calibrate(context: Context, camera: CameraInfo): CalibrationResult =
+  fun userFile(context: Context) = File(context.getExternalFilesDir(null) ?: context.filesDir, USER_FILE)
+
+  /** The calibration of the user's file, with the size it was made for, or null. */
+  fun loadUser(context: Context): Calibration? {
+    val f = userFile(context)
+    if (!f.exists()) return null
+    val line = f.readLines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+      ?: return null
+    val v = line.split(Regex("[\\s,]+")).mapNotNull { it.toDoubleOrNull() }
+    if (v.size < 10 || v[0] < 1 || v[1] < 1) return null
+    return Calibration(v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[0].toInt(), v[1].toInt())
+  }
+
+  fun saveUser(context: Context, c: Calibration, note: String) {
+    userFile(context).writeText(
+      "# width height fx fy cx cy k1 k2 p1 p2 (OPENCV model, pixels of the given size)\n" +
+        "# $note\n" +
+        "${c.width} ${c.height} ${c.fx} ${c.fy} ${c.cx} ${c.cy} ${c.k1} ${c.k2} ${c.p1} ${c.p2}\n",
+    )
+  }
+
+  /** One line for the start window. */
+  fun describeUser(context: Context): String {
+    val c = loadUser(context)
+      ?: return "No calibration yet: a default guess is used (focal length from the device data). " +
+        "Press Calibrate camera."
+    return "Calibration: ${c.width}x${c.height}, f %.1f px, k1 %.4f, k2 %.4f (${USER_FILE})".format(
+      c.fx, c.k1, c.k2,
+    )
+  }
+
+  /**
+   * Intrinsics for a run: the user's file, scaled to the camera frame size if that differs with
+   * the same aspect ratio, else (no file, or another aspect ratio) the default guess.
+   */
+  suspend fun resolve(context: Context, camera: CameraInfo): CalibrationResult {
+    val user = loadUser(context)
+    if (user != null) {
+      val sx = camera.width.toDouble() / user.width
+      val sy = camera.height.toDouble() / user.height
+      if (Math.abs(sx / sy - 1.0) < 0.01) {
+        val c = user.copy(
+          fx = user.fx * sx, fy = user.fy * sx, cx = user.cx * sx, cy = user.cy * sy,
+          width = camera.width, height = camera.height,
+        )
+        val scaled = if (Math.abs(sx - 1.0) > 1e-6) " (scaled from ${user.width}x${user.height})" else ""
+        return CalibrationResult(
+          c,
+          "Camera ${camera.width}x${camera.height}, calibration from $USER_FILE: f = %.1f px, k1 %.4f, k2 %.4f$scaled"
+            .format(c.fx, c.k1, c.k2),
+          fromUser = true,
+        )
+      }
+    }
+    val d = defaultFor(context, camera)
+    val why = if (user != null) {
+      " Calibration file is for ${user.width}x${user.height}, not ${camera.width}x${camera.height}."
+    } else {
+      " No calibration file, press Calibrate camera in the start window."
+    }
+    return d.copy(description = d.description + why)
+  }
+
+  /** Default guess: focal length from the device data, no distortion, principal point at the centre. */
+  suspend fun defaultFor(context: Context, camera: CameraInfo): CalibrationResult =
     withContext(Dispatchers.IO) {
       val base = CarlaCalibration
       val dbWidth = lookupSensorWidthMm(context)
@@ -66,16 +142,9 @@ object CameraCalibrator {
         cx = camera.width / 2.0, cy = camera.height / 2.0,
         width = camera.width, height = camera.height,
       )
-      val file = File(context.getExternalFilesDir(null) ?: context.filesDir, CALIBRATION_FILE)
-      file.writeText(
-        "${calibration.fx} ${calibration.fy} ${calibration.cx} ${calibration.cy} " +
-          "${calibration.k1} ${calibration.k2} ${calibration.p1} ${calibration.p2} " +
-          "${calibration.width} ${calibration.height}\n",
-      )
       CalibrationResult(
         calibration,
-        "Camera ${camera.width}x${camera.height}, f = %.1f px, $source".format(focalPx),
-        file,
+        "Camera ${camera.width}x${camera.height}, default guess: f = %.1f px, $source".format(focalPx),
       )
     }
 

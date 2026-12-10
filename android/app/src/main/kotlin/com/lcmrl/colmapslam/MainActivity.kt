@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -58,6 +59,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -139,7 +141,7 @@ private fun frameInfo(prefix: String, r: FrameResult) =
 
 private enum class Screen { SETUP, RUN }
 
-private enum class StartMode { SIMULATOR, CAMERA }
+private enum class StartMode { SIMULATOR, CAMERA, CALIBRATE_AUTO, CALIBRATE_PHOTOS }
 
 /** Settings for a run started with adb (autorun): dataset/options.txt, solver from the intent. */
 private fun settingsFromOptions(dir: File, solverLabel: String?): RunSettings {
@@ -184,6 +186,7 @@ private fun SetupScreen(
   onChange: (RunSettings) -> Unit,
   onStart: (StartMode) -> Unit,
 ) {
+  val context = LocalContext.current
   val model = findAlikedModel(modelsDir)
   var featuresText by remember { mutableStateOf(settings.numFeatures.toString()) }
   var windowText by remember { mutableStateOf(settings.windowSize.toString()) }
@@ -283,6 +286,27 @@ private fun SetupScreen(
       }
     }
 
+    Text("Camera calibration", style = MaterialTheme.typography.titleMedium)
+    Text(CameraCalibrator.describeUser(context), style = MaterialTheme.typography.bodySmall)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Button(
+        enabled = featuresOk && modelOk,
+        onClick = { onStart(StartMode.CALIBRATE_AUTO) },
+      ) { Text("Calibrate: 30 s keyframes") }
+      Button(
+        enabled = featuresOk && modelOk,
+        onClick = { onStart(StartMode.CALIBRATE_PHOTOS) },
+      ) { Text("Calibrate: 20 photos") }
+    }
+    Text(
+      "Both options extract the local features chosen above (${settings.features.label}, " +
+        "${settings.numFeatures} per image), match all the image pairs (not only consecutive ones), " +
+        "and refine focal length and radial distortion with a bundle adjustment. Keyframes: move the " +
+        "phone slowly over a static, textured scene for 30 s. Photos: shoot 20 images yourself. Run " +
+        "(camera) always uses the saved calibration (${CameraCalibrator.USER_FILE}).",
+      style = MaterialTheme.typography.bodySmall,
+    )
+
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       Button(
         enabled = featuresOk && windowOk && modelOk,
@@ -375,8 +399,8 @@ private fun OdometryScreen(
         }
         status = "Preparing camera calibration..."
         val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
-        val calibration = CameraCalibrator.calibrate(context, camera)
-        status = "${calibration.description}\nSaved to ${calibration.file.path}"
+        val calibration = CameraCalibrator.resolve(context, camera)
+        status = calibration.description
         val session = CameraOdometrySession(
           context, camera, calibration.calibration,
           onResult = { i, r ->
@@ -401,20 +425,250 @@ private fun OdometryScreen(
     }
   }
 
+  // Calibration from the images: local features (ORB or ALIKED), exhaustive matching of all the
+  // pairs, tracks, a small reconstruction and the Ceres bundle adjustment of poses, points and
+  // intrinsics (f, k1, k2), see SfmCalibrator. The result is saved as the user's calibration, which
+  // Run (camera) then uses. At most 30 images are used (a pair is matched for each two of them).
+  suspend fun runSfmCalibration(camera: CameraInfo, start: CalibrationResult, frames: List<GrayFrame>) {
+    val sel = if (frames.size > 30) List(30) { frames[it * (frames.size - 1) / 29] } else frames
+    if (sel.size < 8) {
+      finish("Only ${sel.size} usable images, at least 8 are needed. Nothing saved.")
+      return
+    }
+    var extractor: AlikedExtractor? = null
+    try {
+      if (settings.features == FeatureType.ALIKED) {
+        val model = findAlikedModel(modelsDir)
+        if (model == null) {
+          finish("ALIKED model not found in ${modelsDir.path}")
+          return
+        }
+        status = "Loading the ALIKED model..."
+        extractor = withContext(Dispatchers.Default) { AlikedExtractor(model, settings.numFeatures) }
+      }
+      SfmCalibrator(camera.width, camera.height, start.calibration).use { sfm ->
+        for ((i, f) in sel.withIndex()) {
+          status = "Local features (${settings.features.label}) ${i + 1}/${sel.size}..."
+          withContext(Dispatchers.Default) {
+            val ex = extractor
+            if (ex != null) {
+              sfm.addImageFeatures(ex.extract(f.pixels, f.width, f.height, f.stride, 1.0))
+            } else {
+              sfm.addImageOrb(f.pixels, f.width, f.height, f.stride, settings.numFeatures)
+            }
+          }
+        }
+        val poll = scope.launch {
+          while (true) {
+            delay(300)
+            val p = sfm.progress()
+            if (p.isNotEmpty()) status = p
+          }
+        }
+        val r = withContext(Dispatchers.Default) { sfm.run() }
+        poll.cancel()
+        if (r.ok && r.rmseAfter < 3.0) {
+          val c = Calibration(
+            r.focalPx, r.focalPx, camera.width / 2.0, camera.height / 2.0, r.k1, r.k2, 0.0, 0.0,
+            camera.width, camera.height,
+          )
+          val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+            .format(java.util.Date())
+          CameraCalibrator.saveUser(
+            context, c,
+            "calibrated $stamp: ${r.registered}/${r.images} images, ${r.points} points, " +
+              "RMSE %.2f px, ${settings.features.label}".format(r.rmseAfter),
+          )
+          finish(
+            "Calibration saved: f = %.1f px (initial %.1f), k1 %.4f, k2 %.4f.\n".format(
+              r.focalPx, start.calibration.fx, r.k1, r.k2,
+            ) +
+              "${r.registered}/${r.images} images registered, ${r.verifiedPairs}/${r.pairs} pairs matched, " +
+              "${r.tracks} tracks, ${r.points} points, ${r.rounds} rounds, " +
+              "reprojection RMSE %.2f px.\n".format(r.rmseAfter) +
+              "Run (camera) now uses it (${CameraCalibrator.userFile(context).path}).",
+          )
+        } else {
+          finish(
+            "Calibration failed: ${r.message.ifEmpty { "poor fit" }} (${r.registered}/${r.images} images " +
+              "registered, ${r.verifiedPairs}/${r.pairs} pairs matched, RMSE %.2f px). ".format(r.rmseAfter) +
+              "Nothing saved. Take images of a textured static scene with more overlap and try again.",
+          )
+        }
+      }
+    } catch (e: Exception) {
+      finish("Calibration error: ${e.message}")
+    } finally {
+      extractor?.close()
+    }
+  }
+
+  // Calibration, option 1: 30 s of video, the keyframes (selected by the keypoint displacement gate)
+  // are the images.
+  fun startCalibrationAuto() {
+    trajectory.clear()
+    preview = null
+    running = true
+    scope.launch {
+      var session: CameraOdometrySession? = null
+      try {
+        status = "Preparing camera..."
+        val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
+        val start = CameraCalibrator.resolve(context, camera)  // starting point of the adjustment
+        var cancelled = false
+        val keyframeImages = mutableListOf<GrayFrame>()
+        var keyframes = 0
+        // The odometry (ORB) only provides the keyframe selection and the display here.
+        val s = CameraOdometrySession(
+          context, camera, start.calibration,
+          onResult = { i, r ->
+            scope.launch(Dispatchers.Main) {
+              if (r.isKeyframe) keyframes++
+              onFrameResult("frame $i", r)
+            }
+          },
+          onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
+          settings = RunSettings(FeatureType.ORB, 1000, Solver.MIN_SOLVER, 10, false),
+          onKeyframe = { f -> synchronized(keyframeImages) { if (keyframeImages.size < 150) keyframeImages.add(f) } },
+        )
+        session = s
+        s.start()
+        stopAction = {
+          cancelled = true
+          scope.launch(Dispatchers.Default) {
+            s.stop()
+            withContext(Dispatchers.Main) { finish("Calibration cancelled, nothing saved") }
+          }
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        while (!cancelled) {
+          val elapsed = (SystemClock.elapsedRealtime() - t0) / 1000
+          if (elapsed >= 30) break
+          status = "Calibrating: move the phone slowly around a static, textured scene (translate it,\n" +
+            "do not only rotate).  ${30 - elapsed} s left, $keyframes keyframes"
+          delay(500)
+        }
+        if (cancelled) return@launch
+        stopAction = null
+        withContext(Dispatchers.Default) { s.stop() }
+        val frames = synchronized(keyframeImages) { keyframeImages.toList() }
+        runSfmCalibration(camera, start, frames)
+      } catch (e: Exception) {
+        runCatching { withContext(Dispatchers.Default) { session?.stop() } }
+        finish("Calibration error: ${e.message}")
+      }
+    }
+  }
+
+  // Calibration, option 2: the user takes 20 photos (button), they are the images.
+  var photoMode by remember { mutableStateOf(false) }
+  val photos = remember { mutableStateListOf<GrayFrame>() }
+  var liveFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+  val latestFrame = remember { java.util.concurrent.atomic.AtomicReference<GrayFrame?>(null) }
+  var grabber by remember { mutableStateOf<FrameGrabber?>(null) }
+  var photoCamera by remember { mutableStateOf<CameraInfo?>(null) }
+  var photoStart by remember { mutableStateOf<CalibrationResult?>(null) }
+  val photoTarget = 20
+
+  fun startCalibrationPhotos() {
+    trajectory.clear()
+    preview = null
+    running = true
+    photos.clear()
+    scope.launch {
+      try {
+        status = "Preparing camera..."
+        val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
+        val start = CameraCalibrator.resolve(context, camera)
+        photoCamera = camera
+        photoStart = start
+        var lastShown = 0L
+        val g = FrameGrabber(
+          context, camera,
+          onFrame = { f ->
+            latestFrame.set(f)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastShown > 150) {  // small live view
+              lastShown = now
+              val w = f.width / 4
+              val h = f.height / 4
+              val px = IntArray(w * h)
+              for (y in 0 until h) {
+                for (x in 0 until w) {
+                  val v = f.pixels[(y * 4) * f.stride + x * 4].toInt() and 0xFF
+                  px[y * w + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                }
+              }
+              val bmp = android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+              scope.launch(Dispatchers.Main) { liveFrame = bmp.asImageBitmap() }
+            }
+          },
+          onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
+        )
+        grabber = g
+        g.start()
+        photoMode = true
+        status = "Take $photoTarget photos of a static, textured scene from different positions " +
+          "(move the phone sideways or forward between photos, keep ~70% overlap, no zoom)."
+        stopAction = {
+          photoMode = false
+          scope.launch(Dispatchers.Default) {
+            g.stop()
+            withContext(Dispatchers.Main) { finish("Calibration cancelled, nothing saved") }
+          }
+        }
+      } catch (e: Exception) {
+        finish("Calibration error: ${e.message}")
+      }
+    }
+  }
+
+  // Stops the camera and calibrates with the photos taken so far.
+  fun finishPhotos() {
+    val g = grabber ?: return
+    val camera = photoCamera ?: return
+    val start = photoStart ?: return
+    val frames = photos.toList()
+    photoMode = false
+    grabber = null
+    stopAction = null
+    scope.launch {
+      withContext(Dispatchers.Default) { g.stop() }
+      runSfmCalibration(camera, start, frames)
+    }
+  }
+
+  fun takePhoto() {
+    val f = latestFrame.get() ?: return
+    photos.add(f)
+    status = "Photo ${photos.size}/$photoTarget taken. Move the phone and take the next one."
+    if (photos.size >= photoTarget) finishPhotos()
+  }
+
+  var pendingMode by remember { mutableStateOf(StartMode.CAMERA) }
+  fun startCameraTask(m: StartMode) = when (m) {
+    StartMode.CALIBRATE_AUTO -> startCalibrationAuto()
+    StartMode.CALIBRATE_PHOTOS -> startCalibrationPhotos()
+    else -> startCamera()
+  }
+
   val cameraPermission = rememberLauncherForActivityResult(
     ActivityResultContracts.RequestPermission(),
   ) { granted ->
-    if (granted) startCamera() else status = "Camera permission denied"
+    if (granted) startCameraTask(pendingMode) else status = "Camera permission denied"
+  }
+
+  fun requestCamera(m: StartMode) {
+    pendingMode = m
+    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+      PackageManager.PERMISSION_GRANTED
+    if (granted) startCameraTask(m) else cameraPermission.launch(Manifest.permission.CAMERA)
   }
 
   LaunchedEffect(Unit) {
     when (initialMode) {
       StartMode.SIMULATOR -> startSimulator()
-      StartMode.CAMERA -> {
-        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-          PackageManager.PERMISSION_GRANTED
-        if (granted) startCamera() else cameraPermission.launch(Manifest.permission.CAMERA)
-      }
+      StartMode.CAMERA, StartMode.CALIBRATE_AUTO, StartMode.CALIBRATE_PHOTOS -> requestCamera(initialMode)
       null -> Unit
     }
   }
@@ -439,24 +693,32 @@ private fun OdometryScreen(
       Button(
         enabled = !running,
         contentPadding = compactPadding,
-        onClick = {
-          val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-          if (granted) startCamera() else cameraPermission.launch(Manifest.permission.CAMERA)
-        },
+        onClick = { requestCamera(StartMode.CAMERA) },
       ) { Text("Run") }
       Button(enabled = running, contentPadding = compactPadding, onClick = { stopAction?.invoke() }) {
         Text("Stop")
       }
       Button(enabled = !running, contentPadding = compactPadding, onClick = onSetup) { Text("Setup") }
     }
+    if (photoMode) {
+      Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { takePhoto() }) { Text("Take photo (${photos.size}/$photoTarget)") }
+        Button(enabled = photos.size >= 8, onClick = { finishPhotos() }) { Text("Finish") }
+      }
+    }
     Box(Modifier.fillMaxWidth().weight(1f)) {
-      TrajectoryView3D(trajectory, Modifier.fillMaxSize())
-      Text(
-        "drag: rotate  pinch: zoom  double tap: reset",
-        style = MaterialTheme.typography.labelSmall,
-        modifier = Modifier.align(Alignment.BottomStart),
-      )
+      if (photoMode) {
+        liveFrame?.let {
+          Image(bitmap = it, contentDescription = "Camera view", modifier = Modifier.fillMaxSize())
+        }
+      } else {
+        TrajectoryView3D(trajectory, Modifier.fillMaxSize())
+        Text(
+          "drag: rotate  pinch: zoom  double tap: reset",
+          style = MaterialTheme.typography.labelSmall,
+          modifier = Modifier.align(Alignment.BottomStart),
+        )
+      }
       preview?.let {
         Image(
           bitmap = it,
@@ -492,8 +754,21 @@ private suspend fun runSequence(
   val solver = settings.solver
   val numFeatures = settings.numFeatures
   val windowSize = settings.windowSize
+  // options.txt calibrate_sfm=1 (calibrate_images=N): test of the camera calibration from still
+  // images (all-pairs matching + reconstruction + bundle adjustment) on N images of the dataset.
+  if (options["calibrate_sfm"] == "1") {
+    runSfmTest(
+      dir, images, calibration, settings, modelsDir, options["calibrate_images"]?.toIntOrNull() ?: 20, onStatus,
+    )
+    return
+  }
   val scale = options["scale"]?.toDoubleOrNull() ?: 1.0
-  val calibKeyframes = options["calib_keyframes"]?.toIntOrNull() ?: 10
+  // 0: the intrinsics are fixed (the self-calibration of the first keyframes is off by default).
+  // options.txt calibrate=1: test of the camera calibration (keyframes recorded over the whole
+  // sequence, then the bundle adjustment, result in the report).
+  val testCalibration = options["calibrate"] == "1"
+  val calibRounds = options["calibrate_rounds"]?.toIntOrNull() ?: 1
+  val calibKeyframes = if (testCalibration) 2000 else options["calib_keyframes"]?.toIntOrNull() ?: 0
   val motionCheck = options["motion_check"] != "0"
   // Kalman filter on the reported pose: kalman=1, noises kalman_accel, kalman_pos, kalman_ang_accel,
   // kalman_rot, kalman_gate (defaults 0.2 0.3 0.005 0.01 22.5).
@@ -569,6 +844,16 @@ private suspend fun runSequence(
           }
         }
         val frameTime = if (imu != null) time else -1.0
+        // Calibration test in rounds (options.txt calibrate_rounds): an estimate between the rounds
+        // becomes the intrinsics and the tracking restarts, as in the app.
+        if (testCalibration && calibRounds > 1 && i > 0 &&
+          i % (images.size / calibRounds) == 0 && i / (images.size / calibRounds) < calibRounds
+        ) {
+          val e = vo.calibrate(apply = true)
+          events += "calibration round ${i / (images.size / calibRounds)} at frame $i: ok ${e.ok}, " +
+            "f %.2f, k1 %.4f, k2 %.4f, RMSE %.2f -> %.2f px, ${e.keyframes} keyframes, ${e.points} points"
+              .format(e.focalPx, e.k1, e.k2, e.rmseBefore, e.rmseAfter)
+        }
         val r = if (extractor != null) {
           val g = decodeGray(file) ?: error("Cannot read ${file.name}")
           vo.processGrayFeatures(
@@ -592,6 +877,15 @@ private suspend fun runSequence(
           )
         }
       }
+      if (testCalibration) {
+        val t = SystemClock.elapsedRealtime()
+        val est = vo.calibrate()
+        events += "calibration test, final round (${SystemClock.elapsedRealtime() - t} ms): ok ${est.ok}, " +
+          "f %.2f (start %.2f), k1 %.4f, k2 %.4f, RMSE %.2f -> %.2f px, ".format(
+            est.focalPx, calibration.fx * scale, est.k1, est.k2, est.rmseBefore, est.rmseAfter,
+          ) + "${est.keyframes} keyframes, ${est.points} points, ${est.observations} observations, " +
+          "${est.iterations} iterations, ${est.message}"
+      }
     }
     val report = buildReport(
       dir, images.size, processed, lost, calibration, calibKeyframes, motionCheck, numFeatures, scale,
@@ -607,6 +901,62 @@ private suspend fun runSequence(
   } finally {
     extractor?.close()
   }
+}
+
+// Test of SfmCalibrator on the images of the dataset folder (n evenly spaced ones), starting from
+// calibration.txt (the report shows the start and the result).
+private suspend fun runSfmTest(
+  dir: File,
+  images: List<File>,
+  calibration: Calibration,
+  settings: RunSettings,
+  modelsDir: File,
+  n: Int,
+  onStatus: suspend (String) -> Unit,
+) {
+  val lines = mutableListOf<String>()
+  val chosen = List(minOf(n, images.size)) { images[it * (images.size - 1) / maxOf(1, minOf(n, images.size) - 1)] }
+  lines += "SfM calibration test: ${chosen.size} images (${chosen.first().name} .. ${chosen.last().name}), " +
+    "${settings.features.label}, ${settings.numFeatures} features"
+  lines += "Start: f %.2f, k1 %.4f, k2 %.4f".format(calibration.fx, calibration.k1, calibration.k2)
+  var extractor: AlikedExtractor? = null
+  try {
+    if (settings.features == FeatureType.ALIKED) {
+      val model = findAlikedModel(modelsDir) ?: error("ALIKED model not found")
+      extractor = AlikedExtractor(model, settings.numFeatures)
+    }
+    SfmCalibrator(calibration.width, calibration.height, calibration).use { sfm ->
+      val t0 = SystemClock.elapsedRealtime()
+      for (f in chosen) {
+        val g = decodeGray(f) ?: error("Cannot read ${f.name}")
+        val ex = extractor
+        if (ex != null) {
+          sfm.addImageFeatures(ex.extract(g.pixels, g.width, g.height, g.width, 1.0))
+        } else {
+          sfm.addImageOrb(g.pixels, g.width, g.height, g.width, settings.numFeatures)
+        }
+      }
+      lines += "Features: ${SystemClock.elapsedRealtime() - t0} ms"
+      val t1 = SystemClock.elapsedRealtime()
+      val r = sfm.run()
+      lines += "Calibration (${SystemClock.elapsedRealtime() - t1} ms): ok ${r.ok}, f %.2f, k1 %.4f, k2 %.4f, ".format(
+        r.focalPx, r.k1, r.k2,
+      ) + "RMSE %.2f -> %.2f px, ${r.registered}/${r.images} images registered, ".format(r.rmseBefore, r.rmseAfter) +
+        "${r.verifiedPairs}/${r.pairs} pairs matched, ${r.tracks} tracks, ${r.points} points, " +
+        "${r.observations} observations, ${r.rounds} rounds, ${r.message}"
+    }
+  } catch (e: Exception) {
+    lines += "Error: ${e.message}"
+  } finally {
+    extractor?.close()
+  }
+  runCatching {
+    val out = File(dir.parentFile, "output").apply { mkdirs() }
+    File(out, "report.txt").writeText(lines.joinToString("\n") + "\n")
+  }
+  lines.forEach { Log.i("VOEval", it) }
+  Log.i("VOEval", "DONE")
+  onStatus(lines.joinToString("\n"))
 }
 
 private class GrayImage(val pixels: ByteArray, val width: Int, val height: Int)

@@ -88,6 +88,24 @@ class ImuConfig(
   internal fun toArray() = tBodyCamera + doubleArrayOf(gyroNoise, gyroWalk, accNoise, accWalk)
 }
 
+/** Result of [VisualOdometry.calibrate]. [ok] false: nothing usable, see [message]. */
+data class CalibrationEstimate(
+  val ok: Boolean,
+  val focalPx: Double,
+  val k1: Double,
+  val k2: Double,
+  val cx: Double,
+  val cy: Double,
+  /** Reprojection RMSE (px) with the initial and with the estimated intrinsics. */
+  val rmseBefore: Double,
+  val rmseAfter: Double,
+  val keyframes: Int,
+  val points: Int,
+  val observations: Int,
+  val iterations: Int,
+  val message: String,
+)
+
 /** Solver that estimates the pose of a tracked keyframe. */
 enum class Solver(val id: Int, val label: String, val shortLabel: String) {
   /** PnP (minimal solver, PoseLib) against the points of the previous keyframe only. */
@@ -113,8 +131,12 @@ class VisualOdometry(
   numFeatures: Int = 1000,
   /** Images are resized by this factor before processing, intrinsics follow. */
   scale: Double = 1.0,
-  /** Keyframes used by the focal length self-calibration (bundle adjustment), < 3 turns it off. */
-  calibKeyframes: Int = 10,
+  /**
+   * Keyframes used by the automatic focal length self-calibration (bundle adjustment), < 3 turns
+   * it off (default: the camera internals are fixed). A large value only records the keyframes for
+   * [calibrate], the automatic restart then never happens.
+   */
+  calibKeyframes: Int = 0,
   /** Constant-velocity check: a PnP pose far from the prediction is replaced by it. */
   motionCheck: Boolean = true,
   /** Fills [FrameResult.preview]. */
@@ -170,6 +192,21 @@ class VisualOdometry(
 
   fun reset() = nativeReset(handle)
 
+  /**
+   * Camera calibration (f, k1, k2; principal point at the image centre) by bundle adjustment of
+   * the keyframes recorded since the last initialization. Needs `calibKeyframes` large, see above.
+   * With [apply], a successful estimate becomes the intrinsics of the odometry and tracking
+   * restarts with them (next round). Takes seconds with many keyframes, not for the main thread.
+   */
+  fun calibrate(apply: Boolean = false): CalibrationEstimate {
+    val v = nativeCalibrate(handle, apply)
+    return CalibrationEstimate(
+      ok = v[0] != 0.0, focalPx = v[1], k1 = v[2], k2 = v[3], cx = v[4], cy = v[5],
+      rmseBefore = v[6], rmseAfter = v[7], keyframes = v[8].toInt(), points = v[9].toInt(),
+      observations = v[10].toInt(), iterations = v[11].toInt(), message = nativeLastStatus(handle),
+    )
+  }
+
   override fun close() {
     if (handle != 0L) {
       nativeDestroy(handle)
@@ -219,6 +256,7 @@ class VisualOdometry(
 
   private external fun nativeDestroy(handle: Long)
   private external fun nativeReset(handle: Long)
+  private external fun nativeCalibrate(handle: Long, apply: Boolean): DoubleArray
   private external fun nativeProcessFile(handle: Long, path: String, timestamp: Double): DoubleArray
   private external fun nativeProcessGray(
     handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int, timestamp: Double,

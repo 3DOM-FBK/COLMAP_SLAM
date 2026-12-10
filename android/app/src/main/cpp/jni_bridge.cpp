@@ -12,6 +12,7 @@
 #include <android/log.h>
 #include <opencv2/imgcodecs.hpp>
 
+#include "calibration_sfm.h"
 #include "colmap_ba_check.h"
 #include "mono_odometry.h"
 #include "preview.h"
@@ -144,6 +145,23 @@ JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeReset(JNIE
     toHandle(handle)->vo.reset();
 }
 
+// Camera calibration from the recorded keyframes: [ok, f, k1, k2, cx, cy, rmse before, rmse
+// after, keyframes, points, observations, iterations]; the message goes to nativeLastStatus.
+JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCalibrate(
+    JNIEnv* env, jobject, jlong handle, jboolean apply) {
+    Handle& h = *toHandle(handle);
+    const cslam::CalibrationEstimate e = h.vo.calibrate(apply == JNI_TRUE);
+    h.last_status = e.message;
+    const double v[12] = {e.ok ? 1.0 : 0.0, e.focal, e.k1, e.k2, e.cx, e.cy, e.rmse_before,
+                          e.rmse_after, static_cast<double>(e.num_keyframes),
+                          static_cast<double>(e.num_points),
+                          static_cast<double>(e.num_observations),
+                          static_cast<double>(e.iterations)};
+    jdoubleArray out = env->NewDoubleArray(12);
+    if (out) env->SetDoubleArrayRegion(out, 0, 12, v);
+    return out;
+}
+
 // Image file (jpg, png, ...), read in grayscale.
 JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeProcessFile(
     JNIEnv* env, jobject, jlong handle, jstring path, jdouble timestamp) {
@@ -253,6 +271,79 @@ JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_TrajectoryEvaluator_nat
     jdoubleArray out = env->NewDoubleArray(7);
     if (out) env->SetDoubleArrayRegion(out, 0, 7, v);
     return out;
+}
+
+// ---- Camera calibration from still images (calibration_sfm.h) -----------------------------
+struct SfmHandle {
+    cslam::CalibrationSfm sfm;
+    std::string message;
+    explicit SfmHandle(const cslam::SfmCalibrationOptions& o) : sfm(o) {}
+};
+
+JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeCreate(
+    JNIEnv*, jobject, jint width, jint height, jdouble f0, jdouble k1, jdouble k2, jint rounds) {
+    cslam::SfmCalibrationOptions o;
+    o.image_width = width;
+    o.image_height = height;
+    o.focal0 = f0;
+    o.k1_0 = k1;
+    o.k2_0 = k2;
+    o.rounds = rounds;
+    return reinterpret_cast<jlong>(new SfmHandle(o));
+}
+
+JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeDestroy(JNIEnv*, jobject,
+                                                                             jlong handle) {
+    delete reinterpret_cast<SfmHandle*>(handle);
+}
+
+JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeAddOrb(
+    JNIEnv* env, jobject, jlong handle, jbyteArray data, jint width, jint height, jint rowStride,
+    jint numFeatures) {
+    jbyte* pixels = env->GetByteArrayElements(data, nullptr);
+    if (!pixels) return;
+    const cv::Mat gray(height, width, CV_8UC1, pixels, static_cast<size_t>(rowStride));
+    reinterpret_cast<SfmHandle*>(handle)->sfm.addImageOrb(gray, numFeatures);
+    env->ReleaseByteArrayElements(data, pixels, JNI_ABORT);
+}
+
+JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeAddFeatures(
+    JNIEnv* env, jobject, jlong handle, jfloatArray points, jfloatArray desc, jint n, jint dim) {
+    std::vector<float> p(2 * static_cast<size_t>(n));
+    env->GetFloatArrayRegion(points, 0, 2 * n, p.data());
+    std::vector<cv::Point2f> pts(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) pts[static_cast<size_t>(i)] = cv::Point2f(p[2 * i], p[2 * i + 1]);
+    cv::Mat d(n, dim, CV_32F);
+    env->GetFloatArrayRegion(desc, 0, n * dim, reinterpret_cast<jfloat*>(d.data));
+    reinterpret_cast<SfmHandle*>(handle)->sfm.addImageFeatures(pts, d);
+}
+
+// [ok, f, k1, k2, cx, cy, rmse before, rmse after, images, registered, pairs, verified pairs,
+//  tracks, points, observations, rounds]
+JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeRun(JNIEnv* env, jobject,
+                                                                                 jlong handle) {
+    SfmHandle& h = *reinterpret_cast<SfmHandle*>(handle);
+    const cslam::SfmCalibrationResult r = h.sfm.run();
+    h.message = r.message;
+    const double v[16] = {r.ok ? 1.0 : 0.0, r.focal, r.k1, r.k2, r.cx, r.cy, r.rmse_before,
+                          r.rmse_after, static_cast<double>(r.num_images),
+                          static_cast<double>(r.num_registered), static_cast<double>(r.num_pairs),
+                          static_cast<double>(r.num_verified_pairs), static_cast<double>(r.num_tracks),
+                          static_cast<double>(r.num_points), static_cast<double>(r.num_observations),
+                          static_cast<double>(r.rounds_done)};
+    jdoubleArray out = env->NewDoubleArray(16);
+    if (out) env->SetDoubleArrayRegion(out, 0, 16, v);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeMessage(JNIEnv* env, jobject,
+                                                                                jlong handle) {
+    return env->NewStringUTF(reinterpret_cast<SfmHandle*>(handle)->message.c_str());
+}
+
+JNIEXPORT jstring JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeProgress(JNIEnv* env, jobject,
+                                                                                 jlong handle) {
+    return env->NewStringUTF(reinterpret_cast<SfmHandle*>(handle)->sfm.progress().c_str());
 }
 
 // Self-calibration BA against a COLMAP text model, see colmap_ba_check.h.

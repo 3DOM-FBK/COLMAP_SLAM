@@ -148,6 +148,16 @@ struct FrameResult {
     int ba_num_points = 0;
 };
 
+// Result of MonoOdometry::calibrate(): focal length (fx = fy), radial distortion, principal
+// point (image centre, not refined) of the images that were processed.
+struct CalibrationEstimate {
+    bool ok = false;
+    double focal = 0, k1 = 0, k2 = 0, cx = 0, cy = 0;
+    double rmse_before = 0, rmse_after = 0;  // reprojection RMSE (px)
+    int num_keyframes = 0, num_points = 0, num_observations = 0, iterations = 0;
+    std::string message;
+};
+
 class MonoOdometry {
 public:
     MonoOdometry(const Calibration& calibration, const OdometryOptions& options);
@@ -164,6 +174,15 @@ public:
     // IMU sample (gyro rad/s, accelerometer m/s^2 incl. gravity), in increasing time order.
     void addImu(const ImuSample& sample);
     void reset();
+
+    // Camera calibration from the keyframes recorded since the last (re)initialization: bundle
+    // adjustment of the poses, the tie points and the intrinsics (f, k1, k2). The recording needs
+    // OdometryOptions::self_calibrate with a large calib_num_keyframes, so that the automatic
+    // self-calibration never triggers. With apply, a successful estimate becomes the intrinsics
+    // of the odometry and the tracking restarts with them (the next round: one adjustment over a
+    // long run started with wrong intrinsics can settle on wrong ones, so the calibration is done
+    // in rounds); without it nothing in the odometry changes.
+    CalibrationEstimate calibrate(bool apply = false);
 
 private:
     struct Impl;
