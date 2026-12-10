@@ -11,6 +11,7 @@ import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -61,9 +62,20 @@ class CameraOdometrySession(
   calibration: Calibration,
   private val onResult: (frame: Int, result: FrameResult) -> Unit,
   private val onError: (String) -> Unit,
-  solver: Solver = Solver.MIN_SOLVER,
+  settings: RunSettings = RunSettings(),
+  /** ONNX model for [FeatureType.ALIKED]. The camera mode has no IMU input (yet). */
+  alikedModel: File? = null,
 ) {
-  private val vo = VisualOdometry(calibration, numFeatures = 1000, solver = solver)
+  private val vo = VisualOdometry(
+    calibration, numFeatures = settings.numFeatures, solver = settings.solver,
+    windowSize = settings.windowSize,
+  )
+  private val extractor: AlikedExtractor? =
+    if (settings.features == FeatureType.ALIKED && alikedModel != null) {
+      AlikedExtractor(alikedModel, settings.numFeatures)
+    } else {
+      null
+    }
   private val worker = Executors.newSingleThreadExecutor()
   private val busy = AtomicBoolean(false)
   private val cameraThread = HandlerThread("camera").apply { start() }
@@ -118,7 +130,14 @@ class CameraOdometrySession(
         val h = image.height
         worker.execute {
           try {
-            if (!closed) onResult(++frameCount, vo.processGray(pixels, w, h, stride))
+            if (!closed) {
+              val r = if (extractor != null) {
+                vo.processGrayFeatures(pixels, w, h, stride, -1.0, extractor.extract(pixels, w, h, stride, 1.0))
+              } else {
+                vo.processGray(pixels, w, h, stride)
+              }
+              onResult(++frameCount, r)
+            }
           } catch (e: Exception) {
             onError("Odometry error: ${e.message}")
           } finally {
@@ -157,6 +176,7 @@ class CameraOdometrySession(
     cameraThread.quitSafely()
     worker.shutdown()
     worker.awaitTermination(3, TimeUnit.SECONDS)
+    extractor?.close()
     vo.close()
   }
 }

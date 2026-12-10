@@ -20,7 +20,7 @@
 namespace {
 
 constexpr const char* kTag = "ColmapSlamVO";
-constexpr int kResultSize = 32;
+constexpr int kResultSize = 34;
 
 struct Handle {
     cslam::MonoOdometry vo;
@@ -28,8 +28,9 @@ struct Handle {
     std::string last_status;
     Handle(const cslam::Calibration& c, const cslam::OdometryOptions& o) : vo(c, o) {}
 
-    cslam::FrameResult process(const cv::Mat& gray) {
-        cslam::FrameResult r = vo.process(gray);
+    cslam::FrameResult process(const cv::Mat& gray, double timestamp,
+                               const cslam::ExternalFeatures* features = nullptr) {
+        cslam::FrameResult r = vo.process(gray, timestamp, features);
         preview = cslam::renderPreview(gray, r);
         return r;
     }
@@ -57,6 +58,8 @@ jdoubleArray pack(JNIEnv* env, Handle& h, const cslam::FrameResult& r) {
     v[29] = r.ba_rmse_after;
     v[30] = static_cast<double>(r.ba_num_points);
     v[31] = static_cast<double>(r.map_id);
+    v[32] = r.imu_scale;
+    v[33] = r.imu_ready ? 1.0 : 0.0;
     h.last_status = r.status;
     __android_log_print(ANDROID_LOG_INFO, kTag,
                         "kp=%d matches=%d verified=%d median=%.1fpx points=%d inliers=%d "
@@ -82,7 +85,8 @@ extern "C" {
 JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
     JNIEnv* env, jobject, jdouble fx, jdouble fy, jdouble cx, jdouble cy, jdouble k1, jdouble k2,
     jdouble p1, jdouble p2, jint width, jint height, jint numFeatures, jdouble scale,
-    jint calibKeyframes, jboolean motionCheck, jint solver, jint windowSize) {
+    jint calibKeyframes, jboolean motionCheck, jint solver, jint windowSize,
+    jboolean kalman, jdoubleArray kalmanParams, jdoubleArray imuParams) {
     try {
         cslam::Calibration c;
         c.fx = fx;
@@ -99,6 +103,29 @@ JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
         o.motion_check = motionCheck;
         o.solver = solver == 1 ? cslam::Solver::WindowBa : cslam::Solver::MinSolver;
         o.window_size = windowSize;
+        o.kalman = kalman == JNI_TRUE;
+        // imuParams (optional): T_bc row-major (16), gyro noise, gyro walk, accel noise, accel walk.
+        if (imuParams && env->GetArrayLength(imuParams) >= 20) {
+            double m[20];
+            env->GetDoubleArrayRegion(imuParams, 0, 20, m);
+            o.use_imu = true;
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 4; ++j) o.imu_T_bc(i, j) = m[4 * i + j];
+            }
+            o.imu_noise.gyro = m[16];
+            o.imu_noise.gyro_walk = m[17];
+            o.imu_noise.acc = m[18];
+            o.imu_noise.acc_walk = m[19];
+        }
+        if (kalmanParams && env->GetArrayLength(kalmanParams) >= 5) {
+            double k[5];
+            env->GetDoubleArrayRegion(kalmanParams, 0, 5, k);
+            o.kalman_filter.accel_noise = k[0];
+            o.kalman_filter.pos_noise = k[1];
+            o.kalman_filter.ang_accel_noise = k[2];
+            o.kalman_filter.rot_noise = k[3];
+            o.kalman_filter.gate_chi2 = k[4];
+        }
         o.self_calibrate = calibKeyframes >= 3;  // fewer: self-calibration off
         return reinterpret_cast<jlong>(new Handle(c, o));
     } catch (const std::exception& e) {
@@ -119,7 +146,7 @@ JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeReset(JNIE
 
 // Image file (jpg, png, ...), read in grayscale.
 JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeProcessFile(
-    JNIEnv* env, jobject, jlong handle, jstring path) {
+    JNIEnv* env, jobject, jlong handle, jstring path, jdouble timestamp) {
     const char* chars = env->GetStringUTFChars(path, nullptr);
     const std::string file(chars ? chars : "");
     if (chars) env->ReleaseStringUTFChars(path, chars);
@@ -130,23 +157,61 @@ JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativePr
             return nullptr;
         }
         Handle& h = *toHandle(handle);
-        return pack(env, h, h.process(gray));
+        return pack(env, h, h.process(gray, timestamp));
     } catch (const std::exception& e) {
         throwJava(env, e.what());
         return nullptr;
     }
 }
 
+// One IMU sample: time (s), gyro (rad/s), accelerometer (m/s^2).
+JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeAddImu(
+    JNIEnv*, jobject, jlong handle, jdouble t, jdouble gx, jdouble gy, jdouble gz, jdouble ax,
+    jdouble ay, jdouble az) {
+    cslam::ImuSample s;
+    s.t = t;
+    s.gyro = Eigen::Vector3d(gx, gy, gz);
+    s.acc = Eigen::Vector3d(ax, ay, az);
+    toHandle(handle)->vo.addImu(s);
+}
+
 // Raw 8-bit grayscale pixels (for example the Y plane of a camera frame).
 JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeProcessGray(
-    JNIEnv* env, jobject, jlong handle, jbyteArray data, jint width, jint height, jint rowStride) {
+    JNIEnv* env, jobject, jlong handle, jbyteArray data, jint width, jint height, jint rowStride,
+    jdouble timestamp) {
     jbyte* pixels = env->GetByteArrayElements(data, nullptr);
     if (!pixels) return nullptr;
     jdoubleArray out = nullptr;
     try {
         const cv::Mat gray(height, width, CV_8UC1, pixels, static_cast<size_t>(rowStride));
         Handle& h = *toHandle(handle);
-        out = pack(env, h, h.process(gray));
+        out = pack(env, h, h.process(gray, timestamp));
+    } catch (const std::exception& e) {
+        throwJava(env, e.what());
+    }
+    env->ReleaseByteArrayElements(data, pixels, JNI_ABORT);
+    return out;
+}
+
+// Raw grayscale pixels plus features computed in Kotlin (ALIKED): points = [x0, y0, x1, y1, ...]
+// in pixels of the processed image, desc = n * dim floats (row per keypoint).
+JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeProcessGrayFeatures(
+    JNIEnv* env, jobject, jlong handle, jbyteArray data, jint width, jint height, jint rowStride,
+    jdouble timestamp, jfloatArray points, jfloatArray desc, jint n, jint dim) {
+    jbyte* pixels = env->GetByteArrayElements(data, nullptr);
+    if (!pixels) return nullptr;
+    jdoubleArray out = nullptr;
+    try {
+        const cv::Mat gray(height, width, CV_8UC1, pixels, static_cast<size_t>(rowStride));
+        cslam::ExternalFeatures f;
+        f.points.resize(static_cast<size_t>(n));
+        f.descriptors = cv::Mat(n, dim, CV_32F);
+        std::vector<float> p(2 * static_cast<size_t>(n));
+        env->GetFloatArrayRegion(points, 0, 2 * n, p.data());
+        for (int i = 0; i < n; ++i) f.points[static_cast<size_t>(i)] = cv::Point2f(p[2 * i], p[2 * i + 1]);
+        env->GetFloatArrayRegion(desc, 0, n * dim, reinterpret_cast<jfloat*>(f.descriptors.data));
+        Handle& h = *toHandle(handle);
+        out = pack(env, h, h.process(gray, timestamp, &f));
     } catch (const std::exception& e) {
         throwJava(env, e.what());
     }

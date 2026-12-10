@@ -26,8 +26,14 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -46,6 +52,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +81,8 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     val datasetDir = File(getExternalFilesDir(null), "dataset").apply { mkdirs() }
+    // ONNX model of the ALIKED extractor: <external files dir>/models/*.onnx
+    val modelsDir = File(getExternalFilesDir(null), "models").apply { mkdirs() }
     // adb shell am start -n com.lcmrl.colmapslam/.MainActivity --ez autorun true
     // Optional: --es solver window_ba (default min_solver)
     val autorun = intent.getBooleanExtra("autorun", false)
@@ -102,7 +111,7 @@ class MainActivity : ComponentActivity() {
     }
     setContent {
       MaterialTheme {
-        OdometryScreen(datasetDir, autorun, Solver.fromLabel(intent.getStringExtra("solver")))
+        AppRoot(datasetDir, modelsDir, autorun, intent.getStringExtra("solver"))
       }
     }
   }
@@ -128,12 +137,176 @@ private fun frameInfo(prefix: String, r: FrameResult) =
     "inliers ${r.numInliers}  ${r.status}" +
     if (r.isKeyframe) "  [KF]" else ""
 
+private enum class Screen { SETUP, RUN }
+
+private enum class StartMode { SIMULATOR, CAMERA }
+
+/** Settings for a run started with adb (autorun): dataset/options.txt, solver from the intent. */
+private fun settingsFromOptions(dir: File, solverLabel: String?): RunSettings {
+  val o = readKeyValues(File(dir, "options.txt"))
+  return RunSettings(
+    // Autorun keeps ORB unless the options ask for ALIKED, so older experiments stay comparable.
+    features = if (o["features"] != null) FeatureType.fromLabel(o["features"]) else FeatureType.ORB,
+    numFeatures = o["num_features"]?.toIntOrNull() ?: 1000,
+    solver = Solver.fromLabel(solverLabel),
+    windowSize = o["window_size"]?.toIntOrNull() ?: 10,
+    useImu = o["use_imu"] != "0",
+  ).normalized()
+}
+
+/** Start window first (the choices are remembered), then the run screen. adb autorun skips it. */
 @Composable
-private fun OdometryScreen(datasetDir: File, autorun: Boolean, initialSolver: Solver) {
+private fun AppRoot(datasetDir: File, modelsDir: File, autorun: Boolean, solverExtra: String?) {
+  val context = LocalContext.current
+  val store = remember { SettingsStore(context) }
+  var settings by remember {
+    mutableStateOf(if (autorun) settingsFromOptions(datasetDir, solverExtra) else store.load())
+  }
+  var screen by remember { mutableStateOf(if (autorun) Screen.RUN else Screen.SETUP) }
+  var mode by remember { mutableStateOf(if (autorun) StartMode.SIMULATOR else null) }
+  when (screen) {
+    Screen.SETUP -> SetupScreen(
+      settings, modelsDir,
+      onChange = { settings = it; store.save(it) },
+      onStart = { mode = it; screen = Screen.RUN },
+    )
+    Screen.RUN -> OdometryScreen(
+      datasetDir, modelsDir, settings, mode,
+      onSetup = { mode = null; screen = Screen.SETUP },
+    )
+  }
+}
+
+@Composable
+private fun SetupScreen(
+  settings: RunSettings,
+  modelsDir: File,
+  onChange: (RunSettings) -> Unit,
+  onStart: (StartMode) -> Unit,
+) {
+  val model = findAlikedModel(modelsDir)
+  var featuresText by remember { mutableStateOf(settings.numFeatures.toString()) }
+  var windowText by remember { mutableStateOf(settings.windowSize.toString()) }
+  val ba = settings.solver == Solver.WINDOW_BA
+  val aliked = settings.features == FeatureType.ALIKED
+  val featuresOk = featuresText.toIntOrNull()?.let { it in 100..5000 } == true
+  val windowOk = !ba || windowText.toIntOrNull()?.let { it in 3..30 } == true
+  val modelOk = !aliked || model != null
+
+  Column(
+    Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+      .verticalScroll(rememberScrollState()).padding(16.dp),
+    verticalArrangement = Arrangement.spacedBy(14.dp),
+  ) {
+    Text("Monocular visual odometry", style = MaterialTheme.typography.titleLarge)
+
+    Text("Local features", style = MaterialTheme.typography.titleMedium)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      FeatureType.entries.forEach { f ->
+        FilterChip(
+          selected = settings.features == f,
+          onClick = { onChange(settings.copy(features = f)) },
+          label = { Text(f.label) },
+        )
+      }
+    }
+    if (aliked) {
+      Text(
+        if (model != null) {
+          "ALIKED model: ${model.name} (${model.length() / 1024} kB)"
+        } else {
+          "ALIKED model not found. Copy an ONNX extractor (images -> keypoints, descriptors) to " +
+            "${modelsDir.path}/ or choose ORB."
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = if (model != null) Color.Unspecified else MaterialTheme.colorScheme.error,
+      )
+    }
+
+    OutlinedTextField(
+      value = featuresText,
+      onValueChange = { text ->
+        val digits = text.filter { c -> c.isDigit() }.take(4)
+        featuresText = digits
+        digits.toIntOrNull()?.let { n -> if (n in 100..5000) onChange(settings.copy(numFeatures = n)) }
+      },
+      label = { Text("Number of features") },
+      supportingText = { Text("100 - 5000 per image") },
+      isError = !featuresOk,
+      singleLine = true,
+      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+    )
+
+    Text("Solver", style = MaterialTheme.typography.titleMedium)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Solver.entries.forEach { s ->
+        FilterChip(
+          selected = settings.solver == s,
+          onClick = { onChange(settings.copy(solver = s)) },
+          label = { Text(if (s == Solver.MIN_SOLVER) "Minimal solver (MS)" else "Windowed BA (BA)") },
+        )
+      }
+    }
+    if (ba) {
+      OutlinedTextField(
+        value = windowText,
+        onValueChange = { text ->
+          val digits = text.filter { c -> c.isDigit() }.take(2)
+          windowText = digits
+          digits.toIntOrNull()?.let { n -> if (n in 3..30) onChange(settings.copy(windowSize = n)) }
+        },
+        label = { Text("Window size (keyframes)") },
+        supportingText = { Text("3 - 30") },
+        isError = !windowOk,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+      )
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      Switch(
+        checked = settings.useImu && ba,
+        enabled = ba,
+        onCheckedChange = { onChange(settings.copy(useImu = it)) },
+      )
+      Column {
+        Text("Use IMU data", style = MaterialTheme.typography.titleMedium)
+        Text(
+          if (ba) {
+            "Windowed BA only. Simulator: dataset/imu.txt + extrinsics.txt. " +
+              "The camera mode has no IMU input yet."
+          } else {
+            "Needs the windowed BA."
+          },
+          style = MaterialTheme.typography.bodySmall,
+        )
+      }
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Button(
+        enabled = featuresOk && windowOk && modelOk,
+        onClick = { onStart(StartMode.SIMULATOR) },
+      ) { Text("Run simulator") }
+      Button(
+        enabled = featuresOk && windowOk && modelOk,
+        onClick = { onStart(StartMode.CAMERA) },
+      ) { Text("Run (camera)") }
+    }
+  }
+}
+
+@Composable
+private fun OdometryScreen(
+  datasetDir: File,
+  modelsDir: File,
+  settings: RunSettings,
+  initialMode: StartMode?,
+  onSetup: () -> Unit,
+) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val trajectory = remember { mutableStateListOf<TrackPoint>() }
-  var solver by remember { mutableStateOf(initialSolver) }
   var running by remember { mutableStateOf(false) }
   var stopAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   var status by remember { mutableStateOf("Choose Run simulator or Run (camera)") }
@@ -170,7 +343,8 @@ private fun OdometryScreen(datasetDir: File, autorun: Boolean, initialSolver: So
       try {
         runSequence(
           datasetDir,
-          solver,
+          modelsDir,
+          settings,
           onStatus = { s -> withContext(Dispatchers.Main) { status = s } },
           onFrame = { i, n, r ->
             withContext(Dispatchers.Main) {
@@ -194,6 +368,11 @@ private fun OdometryScreen(datasetDir: File, autorun: Boolean, initialSolver: So
     running = true
     scope.launch {
       try {
+        val modelFile = if (settings.features == FeatureType.ALIKED) findAlikedModel(modelsDir) else null
+        if (settings.features == FeatureType.ALIKED && modelFile == null) {
+          finish("ALIKED model not found in ${modelsDir.path}")
+          return@launch
+        }
         status = "Preparing camera calibration..."
         val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
         val calibration = CameraCalibrator.calibrate(context, camera)
@@ -206,7 +385,8 @@ private fun OdometryScreen(datasetDir: File, autorun: Boolean, initialSolver: So
             }
           },
           onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
-          solver = solver,
+          settings = settings,
+          alikedModel = modelFile,
         )
         session.start()
         stopAction = {
@@ -227,10 +407,26 @@ private fun OdometryScreen(datasetDir: File, autorun: Boolean, initialSolver: So
     if (granted) startCamera() else status = "Camera permission denied"
   }
 
-  LaunchedEffect(Unit) { if (autorun) startSimulator() }
+  LaunchedEffect(Unit) {
+    when (initialMode) {
+      StartMode.SIMULATOR -> startSimulator()
+      StartMode.CAMERA -> {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+          PackageManager.PERMISSION_GRANTED
+        if (granted) startCamera() else cameraPermission.launch(Manifest.permission.CAMERA)
+      }
+      null -> Unit
+    }
+  }
 
   Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(16.dp)) {
-    Text("Monocular ORB visual odometry", style = MaterialTheme.typography.titleLarge)
+    Text("Monocular visual odometry", style = MaterialTheme.typography.titleLarge)
+    Text(
+      "${settings.features.label}, ${settings.numFeatures} features, ${settings.solver.shortLabel}" +
+        (if (settings.solver == Solver.WINDOW_BA) " (window ${settings.windowSize})" else "") +
+        ", IMU ${if (settings.useImu && settings.solver == Solver.WINDOW_BA) "on" else "off"}",
+      style = MaterialTheme.typography.labelMedium,
+    )
     Text(status, style = MaterialTheme.typography.bodyMedium)
     Text(info, style = MaterialTheme.typography.bodySmall)
     Row(
@@ -252,13 +448,7 @@ private fun OdometryScreen(datasetDir: File, autorun: Boolean, initialSolver: So
       Button(enabled = running, contentPadding = compactPadding, onClick = { stopAction?.invoke() }) {
         Text("Stop")
       }
-      // MS = minimal solver, BA = windowed bundle adjustment
-      Button(
-        enabled = !running,
-        contentPadding = compactPadding,
-        modifier = Modifier.widthIn(min = 0.dp),
-        onClick = { solver = solver.next() },
-      ) { Text(solver.shortLabel) }
+      Button(enabled = !running, contentPadding = compactPadding, onClick = onSetup) { Text("Setup") }
     }
     Box(Modifier.fillMaxWidth().weight(1f)) {
       TrajectoryView3D(trajectory, Modifier.fillMaxSize())
@@ -283,7 +473,8 @@ private fun OdometryScreen(datasetDir: File, autorun: Boolean, initialSolver: So
 
 private suspend fun runSequence(
   dir: File,
-  solver: Solver,
+  modelsDir: File,
+  settings: RunSettings,
   onStatus: suspend (String) -> Unit,
   onFrame: suspend (Int, Int, FrameResult) -> Unit,
 ) {
@@ -295,15 +486,65 @@ private suspend fun runSequence(
   val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
   BitmapFactory.decodeFile(images.first().path, bounds)
   val calibration = loadCalibration(dir, bounds.outWidth, bounds.outHeight)
-  // Optional dataset/options.txt: num_features, scale, calib_keyframes (< 3: no self-calibration).
+  // Features, solver, window size and IMU come from the start window (settings). Optional
+  // dataset/options.txt: scale, calib_keyframes (< 3: no self-calibration), motion_check, kalman...
   val options = readKeyValues(File(dir, "options.txt"))
-  val numFeatures = options["num_features"]?.toIntOrNull() ?: 1000
+  val solver = settings.solver
+  val numFeatures = settings.numFeatures
+  val windowSize = settings.windowSize
   val scale = options["scale"]?.toDoubleOrNull() ?: 1.0
   val calibKeyframes = options["calib_keyframes"]?.toIntOrNull() ?: 10
   val motionCheck = options["motion_check"] != "0"
-  val windowSize = options["window_size"]?.toIntOrNull() ?: 10
+  // Kalman filter on the reported pose: kalman=1, noises kalman_accel, kalman_pos, kalman_ang_accel,
+  // kalman_rot, kalman_gate (defaults 0.2 0.3 0.005 0.01 22.5).
+  val kalman = options["kalman"] == "1"
+  val kalmanParams = doubleArrayOf(
+    options["kalman_accel"]?.toDoubleOrNull() ?: 0.2,
+    options["kalman_pos"]?.toDoubleOrNull() ?: 0.3,
+    options["kalman_ang_accel"]?.toDoubleOrNull() ?: 0.005,
+    options["kalman_rot"]?.toDoubleOrNull() ?: 0.01,
+    options["kalman_gate"]?.toDoubleOrNull() ?: 22.5,
+  )
   // Optional dataset/groundtruth.txt: "<image file name without extension> x y z" (metres).
   val groundTruth = loadGroundTruth(File(dir, "groundtruth.txt"))
+  // Optional IMU (used by the window_ba solver, use_imu=0 in options.txt turns it off):
+  //   dataset/imu.txt         "t gx gy gz ax ay az" per line, t in nanoseconds or seconds,
+  //                           gyro rad/s, accelerometer m/s^2 (EuRoC imu0 order)
+  //   dataset/extrinsics.txt  16 numbers, row-major 4x4 pose of the camera in the IMU frame (T_BS)
+  // The image time is the file name (nanoseconds, as in EuRoC) or seconds.
+  val imuSamples = if (!settings.useImu) emptyList() else loadImu(File(dir, "imu.txt"))
+  val extrinsics = File(dir, "extrinsics.txt").takeIf { it.exists() }
+    ?.readText()?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
+  val imu = if (solver == Solver.WINDOW_BA && imuSamples.isNotEmpty() && extrinsics?.size == 16) {
+    ImuConfig(
+      extrinsics.toDoubleArray(),
+      gyroNoise = options["imu_gyro_noise"]?.toDoubleOrNull() ?: 1.7e-3,
+      gyroWalk = options["imu_gyro_walk"]?.toDoubleOrNull() ?: 1.9e-4,
+      accNoise = options["imu_acc_noise"]?.toDoubleOrNull() ?: 2.0e-2,
+      accWalk = options["imu_acc_walk"]?.toDoubleOrNull() ?: 3.0e-3,
+    )
+  } else {
+    null
+  }
+
+  // ALIKED: the extractor runs here (ONNX Runtime), the odometry gets the keypoints and descriptors.
+  var extractor: AlikedExtractor? = null
+  if (settings.features == FeatureType.ALIKED) {
+    val model = findAlikedModel(modelsDir)
+    if (model == null) {
+      onStatus(
+        "ALIKED model not found: copy an ONNX extractor to ${modelsDir.path}/ or choose ORB.",
+      )
+      return
+    }
+    try {
+      extractor = AlikedExtractor(model, numFeatures)
+    } catch (e: Exception) {
+      onStatus("Cannot load the ALIKED model ${model.name}: ${e.message}")
+      return
+    }
+    Log.i("VOEval", "ALIKED ${extractor.description}")
+  }
 
   onStatus("Running on ${images.size} images (${bounds.outWidth}x${bounds.outHeight})")
   val keyframes = mutableListOf<EvalPoint>()
@@ -313,35 +554,105 @@ private suspend fun runSequence(
   try {
     VisualOdometry(
       calibration, numFeatures, scale, calibKeyframes, motionCheck,
-      solver = solver, windowSize = windowSize,
+      solver = solver, windowSize = windowSize, kalman = kalman, kalmanParams = kalmanParams,
+      imu = imu,
     ).use { vo ->
+      var nextImu = 0
       for ((i, file) in images.withIndex()) {
         if (!currentCoroutineContext().isActive) break
-        val r = vo.processFile(file.path)
+        val name = file.nameWithoutExtension
+        val time = imageTime(name)
+        if (imu != null && time >= 0) {  // the IMU samples up to the image time
+          while (nextImu < imuSamples.size && imuSamples[nextImu][0] <= time) {
+            val s = imuSamples[nextImu++]
+            vo.addImu(s[0], s[1], s[2], s[3], s[4], s[5], s[6])
+          }
+        }
+        val frameTime = if (imu != null) time else -1.0
+        val r = if (extractor != null) {
+          val g = decodeGray(file) ?: error("Cannot read ${file.name}")
+          vo.processGrayFeatures(
+            g.pixels, g.width, g.height, g.width, frameTime,
+            extractor.extract(g.pixels, g.width, g.height, g.width, scale),
+          )
+        } else {
+          vo.processFile(file.path, frameTime)
+        }
         onFrame(i + 1, images.size, r)
         processed++
-        val name = file.nameWithoutExtension
         if (r.status.startsWith("tracking lost")) lost++
-        if (r.calibrationUpdated || r.status.startsWith("self-calibration")) {
+        if (r.calibrationUpdated || r.status.startsWith("self-calibration") ||
+          r.status.contains("IMU initialized")
+        ) {
           events += "frame ${i + 1} ($name): ${r.status}"
         }
         if (r.initialized && r.isKeyframe && r.poseUpdated) {
-          keyframes += EvalPoint(r.mapId, name, doubleArrayOf(r.x, r.y, r.z), groundTruth[name])
+          keyframes += EvalPoint(
+            r.mapId, name, doubleArrayOf(r.x, r.y, r.z), groundTruth[name], r.imuScale,
+          )
         }
       }
     }
     val report = buildReport(
       dir, images.size, processed, lost, calibration, calibKeyframes, motionCheck, numFeatures, scale,
-      "${solver.label}" + if (solver == Solver.WINDOW_BA) " (window $windowSize)" else "",
+      "${settings.features.label}, " + solver.label +
+        (if (solver == Solver.WINDOW_BA) " (window $windowSize)" else "") +
+        (if (kalman) ", kalman ${kalmanParams.joinToString(" ")}" else "") +
+        (if (imu != null) ", IMU (${imuSamples.size} samples)" else ""),
       events, keyframes, groundTruth.isNotEmpty(),
     )
     onStatus(report)
   } catch (e: Exception) {
     onStatus("Error: ${e.message}")
+  } finally {
+    extractor?.close()
   }
 }
 
-private class EvalPoint(val map: Int, val name: String, val est: DoubleArray, val gt: DoubleArray?)
+private class GrayImage(val pixels: ByteArray, val width: Int, val height: Int)
+
+/** 8-bit luma of an image file (for the ALIKED extractor). */
+private fun decodeGray(file: File): GrayImage? {
+  val bitmap = BitmapFactory.decodeFile(file.path) ?: return null
+  val w = bitmap.width
+  val h = bitmap.height
+  val argb = IntArray(w * h)
+  bitmap.getPixels(argb, 0, w, 0, 0, w, h)
+  bitmap.recycle()
+  val gray = ByteArray(w * h)
+  for (i in argb.indices) {
+    val c = argb[i]
+    gray[i] = (0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)).toInt().toByte()
+  }
+  return GrayImage(gray, w, h)
+}
+
+private class EvalPoint(
+  val map: Int,
+  val name: String,
+  val est: DoubleArray,
+  val gt: DoubleArray?,
+  /** Metric scale from the IMU (metres per map unit), 0 if the IMU was not initialized. */
+  val imuScale: Double = 0.0,
+)
+
+/** Image time in seconds from a file name: nanoseconds (EuRoC) or seconds, -1 if not a number. */
+private fun imageTime(name: String): Double {
+  val v = name.toDoubleOrNull() ?: return -1.0
+  return if (v > 1e12) v * 1e-9 else v
+}
+
+/** IMU samples [t (s), gx, gy, gz, ax, ay, az] from a text file, sorted by time. */
+private fun loadImu(file: File): List<DoubleArray> {
+  if (!file.exists()) return emptyList()
+  val out = ArrayList<DoubleArray>()
+  for (line in file.readLines()) {
+    val f = line.trim().split(Regex("[\\s,]+")).mapNotNull { it.toDoubleOrNull() }
+    if (f.size < 7) continue
+    out += doubleArrayOf(if (f[0] > 1e12) f[0] * 1e-9 else f[0], f[1], f[2], f[3], f[4], f[5], f[6])
+  }
+  return out.sortedBy { it[0] }
+}
 
 private fun readKeyValues(file: File): Map<String, String> =
   if (!file.exists()) {
@@ -423,6 +734,19 @@ private fun buildReport(
       }
     }
     lines += text
+    // Metric check of the IMU scale: positions times the median IMU scale should fit the
+    // ground truth with a Sim3 scale near 1.
+    val ready = withGt.filter { it.imuScale > 0 }
+    if (ready.size >= 3) {
+      val s = ready.map { it.imuScale }.sorted()[ready.size / 2]
+      val a = TrajectoryEvaluator.align(
+        ready.flatMap { p -> p.est.map { it * s } }.toDoubleArray(),
+        ready.flatMap { it.gt!!.asList() }.toDoubleArray(),
+      )
+      lines += "  IMU-ready keyframes ${ready.size}, IMU scale (median) %.4f; positions x scale: ".format(s) +
+        (a?.let { "ATE RMSE %.3f m, fitted scale %.4f (1.0 = IMU scale matches the ground truth)".format(it.rmse, it.scale) }
+          ?: "no alignment")
+    }
   }
 
   runCatching {

@@ -59,4 +59,5 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.material3)
   implementation(libs.opencv)
+  implementation(libs.onnxruntime.android) // ALIKED feature extractor (ONNX model)
 }

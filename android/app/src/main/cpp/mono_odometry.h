@@ -35,6 +35,9 @@
 
 #include <opencv2/core.hpp>
 
+#include "imu.h"
+#include "pose_filter.h"
+
 namespace cslam {
 
 struct Calibration {
@@ -51,6 +54,14 @@ struct Calibration {
 //    refines it. 3D points are tracked over several keyframes (a local map).
 enum class Solver { MinSolver = 0, WindowBa = 1 };
 
+// Features computed outside the library (ALIKED, run by the app): keypoints in pixels of the
+// processed image (the image times OdometryOptions::scale) and one float descriptor per
+// keypoint (CV_32F, N x D, L2 normalized). Matching then uses the L2 distance.
+struct ExternalFeatures {
+    std::vector<cv::Point2f> points;
+    cv::Mat descriptors;
+};
+
 struct OdometryOptions {
     Solver solver = Solver::MinSolver;
     int window_size = 10;  // WindowBa: keyframes in the window (at least 3)
@@ -61,6 +72,7 @@ struct OdometryOptions {
     int orb_levels = 8;
     int fast_threshold = 7;  // low: synthetic / low-texture scenes give few corners
     float match_ratio = 0.9f;
+    float match_ratio_float = 0.9f;  // ratio test on float (ALIKED) descriptors, L2
     // initialization
     int init_min_matches = 30;
     int init_min_points = 20;
@@ -81,6 +93,17 @@ struct OdometryOptions {
     bool motion_check = true;
     double cv_max_rotation_deg = 10.0;
     double cv_max_translation = 0.7;  // fraction of the predicted step length
+    // Visual-inertial window adjustment (Solver::WindowBa only): needs IMU samples (addImu)
+    // and image timestamps. T_bc: pose of the camera in the IMU (body) frame, i.e. EuRoC's T_BS.
+    // Until the IMU is initialized (scale, gravity, biases from a full window) the visual-only
+    // adjustment runs.
+    bool use_imu = false;
+    ImuNoise imu_noise;
+    cv::Matx44d imu_T_bc = cv::Matx44d::eye();
+    // Constant-velocity Kalman filter of the output pose (see pose_filter.h). The filtered
+    // pose is reported, the map is built from the unfiltered poses.
+    bool kalman = false;
+    PoseFilterOptions kalman_filter;
     // focal length self-calibration by bundle adjustment
     bool self_calibrate = true;
     bool calib_distortion = true;  // also refine the radial distortion k1, k2
@@ -118,6 +141,9 @@ struct FrameResult {
     // its own arbitrary scale. 0 until the first initialization.
     int map_id = 0;
     bool calibration_updated = false;
+    // IMU: true once initialized; imu_scale: metric = imu_scale * map units (0 until then).
+    bool imu_ready = false;
+    double imu_scale = 0;
     double ba_rmse_before = 0, ba_rmse_after = 0;  // reprojection RMSE (px)
     int ba_num_points = 0;
 };
@@ -130,7 +156,13 @@ public:
     // `gray` is an 8-bit single channel image of the calibrated size
     // (calibration.width x height; any size if those are 0, intrinsics are then
     // used as given). Not thread safe.
-    FrameResult process(const cv::Mat& gray);
+    // timestamp: time of the image in seconds, same clock as the IMU samples (-1: unknown,
+    // the IMU is not used for this frame).
+    // features: if given, they replace the ORB extraction (gray is then only used for display).
+    FrameResult process(const cv::Mat& gray, double timestamp = -1.0,
+                        const ExternalFeatures* features = nullptr);
+    // IMU sample (gyro rad/s, accelerometer m/s^2 incl. gravity), in increasing time order.
+    void addImu(const ImuSample& sample);
     void reset();
 
 private:

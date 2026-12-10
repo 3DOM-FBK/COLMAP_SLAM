@@ -86,6 +86,9 @@ add_library(cslam_vo SHARED
   focal_calibration.cpp
   colmap_ba_check.cpp
   window_ba.cpp
+  pose_filter.cpp
+  imu.cpp
+  vi_window_ba.cpp
   preview.cpp
   trajectory_eval.cpp
   jni_bridge.cpp)

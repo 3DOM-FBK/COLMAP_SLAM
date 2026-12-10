@@ -1,6 +1,8 @@
 #include "mono_odometry.h"
 
 #include "focal_calibration.h"
+#include "pose_filter.h"
+#include "vi_window_ba.h"
 #include "window_ba.h"
 
 #include <algorithm>
@@ -54,6 +56,7 @@ struct Frame {
     // Solver::WindowBa: id of the map point of each keypoint (-1: none) and of this frame.
     std::vector<int> wid;
     int uid = -1;
+    double t = -1;  // timestamp (s) of the image, -1 unknown
     cv::Matx44d T_cw = cv::Matx44d::eye();
 };
 
@@ -63,15 +66,20 @@ struct WinObs {
     double x, y;
 };
 struct WinFrame {
-    int uid;
-    cv::Matx44d T_cw;
+    int uid = -1;
+    cv::Matx44d T_cw = cv::Matx44d::eye();
     std::vector<WinObs> obs;
+    double t = -1;  // time (s), -1 unknown
+    // Visual-inertial: velocity (metric, world frame) and IMU biases.
+    Eigen::Vector3d v = Eigen::Vector3d::Zero(), bg = Eigen::Vector3d::Zero(),
+                    ba = Eigen::Vector3d::Zero();
 };
 
 }  // namespace
 
 struct MonoOdometry::Impl {
-    Impl(const Calibration& c, const OdometryOptions& o) : calib(c), opt(o) {
+    Impl(const Calibration& c, const OdometryOptions& o)
+        : calib(c), opt(o), kf(o.kalman_filter) {
         if (opt.scale <= 0.0) throw std::invalid_argument("scale must be > 0");
         if (opt.num_features <= 0) throw std::invalid_argument("num_features must be > 0");
         // Intrinsics of the (resized) images the frames are processed at.
@@ -88,15 +96,27 @@ struct MonoOdometry::Impl {
         orb = cv::ORB::create(opt.num_features, opt.orb_scale_factor, opt.orb_levels, 31, 0, 2,
                               cv::ORB::HARRIS_SCORE, 31, opt.fast_threshold);
         matcher = cv::BFMatcher::create(cv::NORM_HAMMING, false);
+        matcher_l2 = cv::BFMatcher::create(cv::NORM_L2, false);
         ba_recording = opt.self_calibrate;
+        imu_ext = ImuExtrinsics::fromBodyToCamera(opt.imu_T_bc);
+        imu_noise = opt.imu_noise;
     }
 
     // ------------------------------------------------------------ features --
-    Frame extract(const cv::Mat& gray) {
-        cv::Mat img = gray;
-        if (opt.scale != 1.0) cv::resize(gray, img, cv::Size(), opt.scale, opt.scale, cv::INTER_AREA);
+    // ORB, or the features computed outside (ALIKED: pixels of the processed image, float
+    // descriptors).
+    Frame extract(const cv::Mat& gray, const ExternalFeatures* ext) {
         Frame f;
-        orb->detectAndCompute(img, cv::noArray(), f.kp, f.desc);
+        if (ext) {
+            const std::size_t m = ext->points.size();
+            f.kp.resize(m);
+            for (std::size_t i = 0; i < m; ++i) f.kp[i] = cv::KeyPoint(ext->points[i], 1.f);
+            f.desc = ext->descriptors.clone();
+        } else {
+            cv::Mat img = gray;
+            if (opt.scale != 1.0) cv::resize(gray, img, cv::Size(), opt.scale, opt.scale, cv::INTER_AREA);
+            orb->detectAndCompute(img, cv::noArray(), f.kp, f.desc);
+        }
         const std::size_t n = f.kp.size();
         f.has3d.assign(n, 0);
         f.pt3d.resize(n);
@@ -116,11 +136,14 @@ struct MonoOdometry::Impl {
         std::vector<cv::DMatch> out;
         if (a.desc.rows < 2 || b.desc.rows < 2) return out;
         std::vector<std::vector<cv::DMatch>> ab, ba;
-        matcher->knnMatch(a.desc, b.desc, ab, 2);
-        matcher->knnMatch(b.desc, a.desc, ba, 1);
+        const bool is_float = a.desc.type() == CV_32F;  // ALIKED: L2, ORB: Hamming
+        const cv::Ptr<cv::BFMatcher>& bf = is_float ? matcher_l2 : matcher;
+        const float ratio = is_float ? opt.match_ratio_float : opt.match_ratio;
+        bf->knnMatch(a.desc, b.desc, ab, 2);
+        bf->knnMatch(b.desc, a.desc, ba, 1);
         out.reserve(ab.size());
         for (const auto& m : ab) {
-            if (m.size() < 2 || m[0].distance >= opt.match_ratio * m[1].distance) continue;
+            if (m.size() < 2 || m[0].distance >= ratio * m[1].distance) continue;
             const auto& back = ba[m[0].trainIdx];
             if (back.empty() || back[0].trainIdx != m[0].queryIdx) continue;
             out.push_back(m[0]);
@@ -243,8 +266,8 @@ struct MonoOdometry::Impl {
             clearWindowMap();
             ref_frame->uid = next_uid++;
             cur.uid = next_uid++;
-            window.push_back({ref_frame->uid, ref.T_cw, {}});
-            window.push_back({cur.uid, cur.T_cw, {}});
+            pushWin(ref_frame->uid, ref.T_cw, ref.t);
+            pushWin(cur.uid, cur.T_cw, cur.t);
         }
         const int count = triangulate(ref, cur, ms, sel, opt.init_min_tri_angle_deg);
         if (count < opt.init_min_points) {
@@ -391,15 +414,34 @@ struct MonoOdometry::Impl {
         ref_age = 0;
     }
 
-    FrameResult process(const cv::Mat& gray) {
+    // Pose reported for the current frame: the Kalman-filtered one if the filter is on.
+    cv::Matx44d outputPose() const { return kf_pose ? *kf_pose : last_T_cw.inv(); }
+
+    // Kalman filter: starts with the pose of the initialization, one measurement per tracked
+    // keyframe afterwards (the map keeps the unfiltered poses, only the output is filtered).
+    void kalmanStart() {
+        if (!opt.kalman) return;
+        kf.reset();
+        kf_pose = kf.update(last_T_cw.inv(), frame_index).T_wc;
+    }
+
+    void kalmanUpdate(const Frame& cur, FrameResult& r) {
+        const PoseFilter::Output o = kf.update(cur.T_cw.inv(), frame_index);
+        kf_pose = o.T_wc;
+        if (!o.accepted) r.status += " [kalman: measurement rejected]";
+    }
+
+    FrameResult process(const cv::Mat& gray, double timestamp, const ExternalFeatures* ext) {
         const int64 t0 = cv::getTickCount();
+        ++frame_index;
         FrameResult r;
         if (gray.empty() || gray.type() != CV_8UC1) {
             r.status = "invalid image (need 8-bit grayscale)";
-            r.T_world_cam = last_T_cw.inv();
+            r.T_world_cam = outputPose();
             return r;
         }
-        Frame cur = extract(gray);
+        Frame cur = extract(gray, ext);
+        cur.t = timestamp;
         r.num_keypoints = static_cast<int>(cur.kp.size());
         r.image_width = static_cast<int>(std::lround(gray.cols * opt.scale));
         r.image_height = static_cast<int>(std::lround(gray.rows * opt.scale));
@@ -412,8 +454,10 @@ struct MonoOdometry::Impl {
             std::snprintf(text, sizeof text, "not a keyframe (median %.1f px)", r.median_disp_px);
             r.status = text;
             r.initialized = initialized;
-            r.T_world_cam = last_T_cw.inv();
+            r.T_world_cam = outputPose();
             r.focal_px = focal;
+        r.imu_ready = imu_ready;
+        r.imu_scale = imu_ready ? imu_scale : 0.0;
             r.map_id = map_counter;
             r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
             return r;
@@ -438,6 +482,7 @@ struct MonoOdometry::Impl {
                     initialized = true;
                     ++map_counter;
                     lost_frames = 0;
+                    kalmanStart();
                 } else if (ref_age >= opt.init_max_gap || r.num_matches < opt.init_min_matches) {
                     // The reference is too old, or too little of it is still visible.
                     startReference(std::move(cur));
@@ -448,8 +493,10 @@ struct MonoOdometry::Impl {
         }
 
         r.initialized = initialized;
-        r.T_world_cam = last_T_cw.inv();
+        r.T_world_cam = outputPose();
         r.focal_px = focal;
+        r.imu_ready = imu_ready;
+        r.imu_scale = imu_ready ? imu_scale : 0.0;
         r.map_id = map_counter;
         r.time_ms = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
         return r;
@@ -471,6 +518,8 @@ struct MonoOdometry::Impl {
                 initialized = false;
                 prev_frame.reset();
                 clearWindowMap();
+                kf.reset();
+                kf_pose.reset();
                 pose_n1 = pose_n2 = std::nullopt;
                 startReference(std::move(cur));
                 r.status = "tracking lost, re-initializing";
@@ -493,7 +542,7 @@ struct MonoOdometry::Impl {
 
         if (windowMode() && r.pose_updated) {
             cur.uid = next_uid++;
-            window.push_back({cur.uid, cur.T_cw, {}});
+            pushWin(cur.uid, cur.T_cw, cur.t);
         }
 
         // Points for the next frame: PnP inliers keep their 3D point (consistent
@@ -518,6 +567,7 @@ struct MonoOdometry::Impl {
         }
         triangulate(prev, cur, ms, fresh, opt.tri_min_angle_deg);
         if (windowMode() && r.pose_updated) windowAdjust(cur, r);
+        if (opt.kalman && r.pose_updated) kalmanUpdate(cur, r);
 
         last_T_cw = cur.T_cw;
         prev_frame = std::make_unique<Frame>(std::move(cur));
@@ -533,6 +583,35 @@ struct MonoOdometry::Impl {
     void clearWindowMap() {
         window.clear();
         wlandmarks.clear();
+        imu_ready = false;  // a new map has a new scale: the IMU is initialized again
+    }
+
+    // Camera center (map units) of a world -> camera pose.
+    static Eigen::Vector3d cameraCenter(const cv::Matx44d& T_cw) {
+        const cv::Matx33d R = T_cw.get_minor<3, 3>(0, 0);
+        const cv::Vec3d t(T_cw(0, 3), T_cw(1, 3), T_cw(2, 3));
+        const cv::Vec3d c = -(R.t() * t);
+        return Eigen::Vector3d(c[0], c[1], c[2]);
+    }
+
+    // Adds a keyframe to the window. With the IMU running, its velocity starts from the finite
+    // difference of the camera centers (metric) and its biases from the previous keyframe.
+    void pushWin(int uid, const cv::Matx44d& T_cw, double t) {
+        WinFrame f;
+        f.uid = uid;
+        f.T_cw = T_cw;
+        f.t = t;
+        if (!window.empty()) {
+            const WinFrame& prev = window.back();
+            f.bg = prev.bg;
+            f.ba = prev.ba;
+            if (imu_ready && prev.t >= 0 && t > prev.t) {
+                f.v = imu_scale * (cameraCenter(T_cw) - cameraCenter(prev.T_cw)) / (t - prev.t);
+            } else {
+                f.v = prev.v;
+            }
+        }
+        window.push_back(f);
     }
 
     void recordWin(int uid, int id, const cv::Point2f& n) {
@@ -583,11 +662,22 @@ struct MonoOdometry::Impl {
                 }
             }
         }
+        if (imu_ready && viSolve(cur, r, in, ids)) return;
+
         const WindowResult res = solveWindow(in);
         if (!res.ok || !(res.rmse_after < 5.0)) return;
-
         for (std::size_t k = 0; k < window.size(); ++k) window[k].T_cw = res.T_cw[k];
         for (std::size_t j = 0; j < ids.size(); ++j) wlandmarks[ids[j]] = res.points[j];
+        char text[160];
+        std::snprintf(text, sizeof text, "tracking (window BA: %d frames, %d pts, RMSE %.2f -> %.2f px)",
+                      static_cast<int>(window.size()), static_cast<int>(ids.size()), res.rmse_before,
+                      res.rmse_after);
+        commitWindow(cur, r, text);
+        if (opt.use_imu && !imu_ready) tryInitImu(r);
+    }
+
+    // The refined pose of `cur` replaces the PnP one, its 3D points are updated.
+    void commitWindow(Frame& cur, FrameResult& r, const char* status) {
         cur.T_cw = window.back().T_cw;
         pose_n1 = cur.T_cw.inv();
         for (std::size_t i = 0; i < cur.kp.size(); ++i) {
@@ -597,13 +687,99 @@ struct MonoOdometry::Impl {
             cur.pt3d[i] = it->second;
             cur.has3d[i] = 1;
         }
-        if (r.status == "tracking") {
-            char text[120];
-            std::snprintf(text, sizeof text, "tracking (window BA: %d frames, %d pts, RMSE %.2f -> %.2f px)",
-                          static_cast<int>(window.size()), static_cast<int>(ids.size()),
-                          res.rmse_before, res.rmse_after);
-            r.status = text;
+        if (r.status == "tracking") r.status = status;
+    }
+
+    // ------------------------------------------------ visual-inertial --
+    void addImu(const ImuSample& s) {
+        if (!imu_buf.empty() && s.t <= imu_buf.back().t) return;  // keep it sorted
+        imu_buf.push_back(s);
+        while (imu_buf.size() > 8000) imu_buf.pop_front();
+    }
+
+    bool windowHasTimes() const {
+        for (const auto& f : window) {
+            if (f.t < 0) return false;
         }
+        return true;
+    }
+
+    // Scale, gravity, velocities and gyro bias of the window from the visual poses and the IMU.
+    void tryInitImu(FrameResult& r) {
+        if (imu_buf.size() < 10 || window.size() < static_cast<std::size_t>(std::max(opt.window_size, 4)) ||
+            !windowHasTimes()) {
+            return;
+        }
+        ImuInitInput ii;
+        ii.ext = imu_ext;
+        for (const auto& f : window) {
+            ii.T_cw.push_back(f.T_cw);
+            ii.t.push_back(f.t);
+        }
+        const ImuInitResult res = initializeImu(ii, imu_buf, imu_noise);
+        char text[200];
+        if (!res.ok) {
+            std::snprintf(text, sizeof text, " [IMU init failed: %s]", res.message.c_str());
+            r.status += text;
+            return;
+        }
+        imu_scale = res.scale;
+        imu_gdir = res.gravity.normalized();
+        for (std::size_t k = 0; k < window.size(); ++k) {
+            window[k].v = res.velocity[k];
+            window[k].bg = res.gyro_bias;
+            window[k].ba = Eigen::Vector3d::Zero();
+        }
+        imu_ready = true;
+        std::snprintf(text, sizeof text, " [IMU initialized: scale %.4f, |g| %.2f, gyro bias %.4f %.4f %.4f]",
+                      res.scale, res.gravity.norm(), res.gyro_bias.x(), res.gyro_bias.y(),
+                      res.gyro_bias.z());
+        r.status += text;
+    }
+
+    // Visual-inertial window adjustment. Returns false (nothing applied) if it cannot run or
+    // fails; the visual-only adjustment is then used.
+    bool viSolve(Frame& cur, FrameResult& r, const WindowInput& in, const std::vector<int>& ids) {
+        if (!windowHasTimes()) return false;
+        ViWindowInput vin;
+        vin.T_cw = in.T_cw;
+        vin.points = in.points;
+        vin.observations = in.observations;
+        vin.focal = focal;
+        vin.ext = imu_ext;
+        vin.noise = imu_noise;
+        vin.scale = imu_scale;
+        vin.gravity_dir = imu_gdir;
+        vin.num_fixed = 2;
+        for (std::size_t k = 0; k < window.size(); ++k) {
+            vin.v.push_back(window[k].v);
+            vin.bg.push_back(window[k].bg);
+            vin.ba.push_back(window[k].ba);
+            if (k + 1 < window.size()) {
+                const Preintegration pre = preintegrate(imu_buf, window[k].t, window[k + 1].t,
+                                                        window[k].bg, window[k].ba, imu_noise);
+                if (!pre.valid) return false;
+                vin.pre.push_back(pre);
+            }
+        }
+        const ViWindowResult res = solveViWindow(vin);
+        if (!res.ok || !(res.rmse_after < 5.0) || !(res.scale > 0)) return false;
+        for (std::size_t k = 0; k < window.size(); ++k) {
+            window[k].T_cw = res.T_cw[k];
+            window[k].v = res.v[k];
+            window[k].bg = res.bg[k];
+            window[k].ba = res.ba[k];
+        }
+        for (std::size_t j = 0; j < ids.size(); ++j) wlandmarks[ids[j]] = res.points[j];
+        imu_scale = res.scale;
+        imu_gdir = res.gravity_dir;
+        char text[200];
+        std::snprintf(text, sizeof text,
+                      "tracking (VI window BA: %d frames, %d pts, RMSE %.2f -> %.2f px, IMU %.2f, scale %.4f)",
+                      static_cast<int>(window.size()), static_cast<int>(ids.size()), res.rmse_before,
+                      res.rmse_after, res.imu_rmse, res.scale);
+        commitWindow(cur, r, text);
+        return true;
     }
 
     // ------------------------------------------------ focal self-calibration --
@@ -678,6 +854,8 @@ struct MonoOdometry::Impl {
         ref_age = 0;
         lost_frames = 0;
         clearWindowMap();
+        kf.reset();
+        kf_pose.reset();
     }
 
     void reset() {
@@ -691,7 +869,7 @@ struct MonoOdometry::Impl {
     double focal = 1.0;
     cv::Mat K, distCoeffs;
     cv::Ptr<cv::ORB> orb;
-    cv::Ptr<cv::BFMatcher> matcher;
+    cv::Ptr<cv::BFMatcher> matcher, matcher_l2;
 
     bool initialized = false;
     std::unique_ptr<Frame> ref_frame;   // before initialization
@@ -714,6 +892,19 @@ struct MonoOdometry::Impl {
     std::deque<WinFrame> window;
     std::unordered_map<int, cv::Point3d> wlandmarks;
     int next_wid = 0, next_uid = 0;
+
+    // IMU (visual-inertial window adjustment).
+    std::deque<ImuSample> imu_buf;
+    ImuExtrinsics imu_ext;
+    ImuNoise imu_noise;
+    bool imu_ready = false;
+    double imu_scale = 1.0;  // metric = imu_scale * map units
+    Eigen::Vector3d imu_gdir = Eigen::Vector3d(0, 1, 0);
+
+    // Kalman filter of the output pose.
+    PoseFilter kf;
+    int frame_index = 0;
+    std::optional<cv::Matx44d> kf_pose;  // filtered T_world_cam, empty until the first map exists
 };
 
 MonoOdometry::MonoOdometry(const Calibration& calibration, const OdometryOptions& options)
@@ -721,7 +912,12 @@ MonoOdometry::MonoOdometry(const Calibration& calibration, const OdometryOptions
 
 MonoOdometry::~MonoOdometry() = default;
 
-FrameResult MonoOdometry::process(const cv::Mat& gray) { return impl_->process(gray); }
+FrameResult MonoOdometry::process(const cv::Mat& gray, double timestamp,
+                                  const ExternalFeatures* features) {
+    return impl_->process(gray, timestamp, features);
+}
+
+void MonoOdometry::addImu(const ImuSample& sample) { impl_->addImu(sample); }
 
 void MonoOdometry::reset() { impl_->reset(); }
 

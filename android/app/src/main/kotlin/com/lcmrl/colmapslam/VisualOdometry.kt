@@ -54,15 +54,38 @@ data class FrameResult(
   val baNumPoints: Int,
   /** Number of the current map, it increases at every (re)initialization (own scale per map). */
   val mapId: Int,
-  /** T_world_cam (camera to world), row-major 4x4. Arbitrary scale (monocular). */
+  /** T_world_cam (camera to world), row-major 4x4. Map units (arbitrary scale, monocular). */
   val pose: DoubleArray,
   val status: String,
+  /** IMU initialized (visual-inertial window adjustment running). */
+  val imuReady: Boolean = false,
+  /** Metric scale: metres = imuScale * map units. 0 until the IMU is initialized. */
+  val imuScale: Double = 0.0,
   /** Frame with the displacement vectors (green) and the keyframe light, for display. */
   val preview: Bitmap? = null,
 ) {
   val x get() = pose[3]
   val y get() = pose[7]
   val z get() = pose[11]
+}
+
+/**
+ * IMU configuration. [tBodyCamera]: row-major 4x4 pose of the camera in the IMU (body) frame
+ * (EuRoC: T_BS of cam0). Noise densities: gyro (rad/s/sqrt(Hz)), gyro bias walk, accelerometer
+ * (m/s^2/sqrt(Hz)), accelerometer bias walk. The defaults are the EuRoC values inflated ~10x.
+ */
+class ImuConfig(
+  val tBodyCamera: DoubleArray,
+  val gyroNoise: Double = 1.7e-3,
+  val gyroWalk: Double = 1.9e-4,
+  val accNoise: Double = 2.0e-2,
+  val accWalk: Double = 3.0e-3,
+) {
+  init {
+    require(tBodyCamera.size == 16) { "tBodyCamera must have 16 values" }
+  }
+
+  internal fun toArray() = tBodyCamera + doubleArrayOf(gyroNoise, gyroWalk, accNoise, accWalk)
 }
 
 /** Solver that estimates the pose of a tracked keyframe. */
@@ -99,21 +122,51 @@ class VisualOdometry(
   /** [Solver.WINDOW_BA]: number of keyframes in the sliding window. */
   solver: Solver = Solver.MIN_SOLVER,
   windowSize: Int = 10,
+  /** Constant-velocity Kalman filter on the reported pose, see [kalmanParams]. */
+  kalman: Boolean = false,
+  /** Filter noises: accel (fraction of step), position (fraction of step), angular accel (rad), rotation (rad), gate (chi2, 6 dof). */
+  kalmanParams: DoubleArray = doubleArrayOf(0.2, 0.3, 0.005, 0.01, 22.5),
+  /** Visual-inertial window adjustment ([Solver.WINDOW_BA] only): feed [addImu] and timestamps. */
+  imu: ImuConfig? = null,
 ) : AutoCloseable {
 
   private var handle: Long = nativeCreate(
     calibration.fx, calibration.fy, calibration.cx, calibration.cy,
     calibration.k1, calibration.k2, calibration.p1, calibration.p2,
     calibration.width, calibration.height, numFeatures, scale, calibKeyframes,
-    motionCheck, solver.id, windowSize,
+    motionCheck, solver.id, windowSize, kalman, kalmanParams, imu?.toArray(),
   )
 
-  /** Processes an image file (any format OpenCV reads), read as grayscale. */
-  fun processFile(path: String): FrameResult = unpack(nativeProcessFile(handle, path))
+  /**
+   * Processes an image file (any format OpenCV reads), read as grayscale. [timestamp]: time of
+   * the image in seconds, same clock as [addImu] (negative: unknown, no IMU for this frame).
+   */
+  fun processFile(path: String, timestamp: Double = -1.0): FrameResult =
+    unpack(nativeProcessFile(handle, path, timestamp))
 
   /** Processes raw 8-bit grayscale pixels, e.g. the Y plane of a camera frame. */
-  fun processGray(pixels: ByteArray, width: Int, height: Int, rowStride: Int = width): FrameResult =
-    unpack(nativeProcessGray(handle, pixels, width, height, rowStride))
+  fun processGray(
+    pixels: ByteArray, width: Int, height: Int, rowStride: Int = width, timestamp: Double = -1.0,
+  ): FrameResult = unpack(nativeProcessGray(handle, pixels, width, height, rowStride, timestamp))
+
+  /**
+   * Like [processGray] with the local features computed outside (see [AlikedExtractor]): they
+   * replace the ORB extraction, matching then uses the L2 distance of the descriptors. The
+   * keypoints are in pixels of the processed image (image times the `scale` of this object).
+   */
+  fun processGrayFeatures(
+    pixels: ByteArray, width: Int, height: Int, rowStride: Int, timestamp: Double,
+    features: ExtractedFeatures,
+  ): FrameResult = unpack(
+    nativeProcessGrayFeatures(
+      handle, pixels, width, height, rowStride, timestamp, features.points, features.descriptors,
+      features.count, features.dim,
+    ),
+  )
+
+  /** One IMU sample: time (s), gyroscope (rad/s), accelerometer (m/s^2, gravity included). */
+  fun addImu(t: Double, gx: Double, gy: Double, gz: Double, ax: Double, ay: Double, az: Double) =
+    nativeAddImu(handle, t, gx, gy, gz, ax, ay, az)
 
   fun reset() = nativeReset(handle)
 
@@ -141,6 +194,8 @@ class VisualOdometry(
     baRmseAfter = v[29],
     baNumPoints = v[30].toInt(),
     mapId = v[31].toInt(),
+    imuScale = v[32],
+    imuReady = v[33] != 0.0,
     pose = v.copyOfRange(10, 26),
     status = nativeLastStatus(handle),
     preview = if (withPreview) readPreview() else null,
@@ -159,14 +214,22 @@ class VisualOdometry(
     k1: Double, k2: Double, p1: Double, p2: Double,
     width: Int, height: Int, numFeatures: Int, scale: Double, calibKeyframes: Int,
     motionCheck: Boolean, solver: Int, windowSize: Int,
+    kalman: Boolean, kalmanParams: DoubleArray, imuParams: DoubleArray?,
   ): Long
 
   private external fun nativeDestroy(handle: Long)
   private external fun nativeReset(handle: Long)
-  private external fun nativeProcessFile(handle: Long, path: String): DoubleArray
+  private external fun nativeProcessFile(handle: Long, path: String, timestamp: Double): DoubleArray
   private external fun nativeProcessGray(
-    handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int,
+    handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int, timestamp: Double,
   ): DoubleArray
+  private external fun nativeProcessGrayFeatures(
+    handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int, timestamp: Double,
+    points: FloatArray, desc: FloatArray, n: Int, dim: Int,
+  ): DoubleArray
+  private external fun nativeAddImu(
+    handle: Long, t: Double, gx: Double, gy: Double, gz: Double, ax: Double, ay: Double, az: Double,
+  )
   private external fun nativeLastStatus(handle: Long): String
   private external fun nativePreview(handle: Long): IntArray?
 
