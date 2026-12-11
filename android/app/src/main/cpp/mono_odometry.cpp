@@ -55,9 +55,19 @@ struct Frame {
     int slot = -1;
     // Solver::WindowBa: id of the map point of each keypoint (-1: none) and of this frame.
     std::vector<int> wid;
+    // Track (Impl::tracks) of each keypoint that has no 3D point yet (-1: none).
+    std::vector<int> tid;
     int uid = -1;
     double t = -1;  // timestamp (s) of the image, -1 unknown
     cv::Matx44d T_cw = cv::Matx44d::eye();
+};
+
+// A feature followed over several keyframes whose 3D point could not be triangulated yet
+// (triangulation angle too small): triangulated from the oldest observation as soon as the
+// camera has moved enough.
+struct Track {
+    cv::Matx44d T0 = cv::Matx44d::eye();  // pose (world -> camera) of the first observation
+    std::vector<std::pair<int, cv::Point2f>> obs;  // (frame uid, normalized point), oldest first
 };
 
 // Solver::WindowBa: a keyframe of the window with its observations (normalized coordinates).
@@ -127,6 +137,7 @@ struct MonoOdometry::Impl {
         f.pt3d.resize(n);
         f.pt_id.assign(n, -1);
         f.wid.assign(n, -1);
+        f.tid.assign(n, -1);
         if (n > 0) {
             std::vector<cv::Point2f> raw(n);
             for (std::size_t i = 0; i < n; ++i) raw[i] = f.kp[i].pt;
@@ -220,6 +231,85 @@ struct MonoOdometry::Impl {
         return count;
     }
 
+    // ------------------------------------------------- triangulation of tracks --
+    // Pose of the first observation of a track (the refined one while it is in the window).
+    cv::Matx44d anchorPose(const Track& tr) const {
+        const int uid = tr.obs.front().first;
+        if (uid >= 0) {
+            for (auto it = window.rbegin(); it != window.rend(); ++it) {
+                if (it->uid == uid) return it->T_cw;
+            }
+        }
+        return tr.T0;
+    }
+
+    // 0: triangulated (X), 1: angle too small (keep the track), 2: rejected.
+    int triangulateTrack(const Track& tr, const Frame& cur, int t, cv::Vec3d& X) const {
+        const cv::Matx44d Ta = anchorPose(tr);
+        const cv::Matx44d& Tb = cur.T_cw;
+        const cv::Point2f& xa = tr.obs.front().second;
+        const cv::Point2f& xb = cur.norm[t];
+        cv::Matx44d A;
+        for (int j = 0; j < 4; ++j) {
+            A(0, j) = xa.x * Ta(2, j) - Ta(0, j);
+            A(1, j) = xa.y * Ta(2, j) - Ta(1, j);
+            A(2, j) = xb.x * Tb(2, j) - Tb(0, j);
+            A(3, j) = xb.y * Tb(2, j) - Tb(1, j);
+        }
+        cv::Mat w, u, vt;
+        cv::SVD::compute(cv::Mat(A), w, u, vt);
+        const double* h = vt.ptr<double>(3);
+        if (std::abs(h[3]) < 1e-12) return 2;
+        X = cv::Vec3d(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        const cv::Matx33d Ra = Ta.get_minor<3, 3>(0, 0), Rb = Tb.get_minor<3, 3>(0, 0);
+        const cv::Vec3d ta(Ta(0, 3), Ta(1, 3), Ta(2, 3)), tb(Tb(0, 3), Tb(1, 3), Tb(2, 3));
+        const cv::Vec3d pa = Ra * X + ta, pb = Rb * X + tb;
+        if (pa[2] <= 1e-9 || pb[2] <= 1e-9) return 2;
+        const double thr = opt.tri_max_error_px / focal;
+        if (std::hypot(pa[0] / pa[2] - xa.x, pa[1] / pa[2] - xa.y) > thr) return 2;
+        if (std::hypot(pb[0] / pb[2] - xb.x, pb[1] / pb[2] - xb.y) > thr) return 2;
+        const cv::Vec3d ra = X - (-(Ra.t() * ta)), rb = X - (-(Rb.t() * tb));
+        const double cosang = ra.dot(rb) / (cv::norm(ra) * cv::norm(rb) + 1e-18);
+        if (cosang > std::cos(opt.tri_min_angle_deg / kRad2Deg)) return 1;
+        return 0;
+    }
+
+    // Replaces triangulate(prev, cur, ...) for the matches without a 3D point: a match whose
+    // angle is too small keeps its track (anchored at its first observation) for the next
+    // keyframes instead of being discarded.
+    void triangulateWithTracks(const Frame& prev, Frame& cur, const std::vector<cv::DMatch>& ms,
+                               const std::vector<int>& fresh) {
+        std::unordered_map<int, Track> next;
+        for (int i : fresh) {
+            const int q = ms[i].queryIdx, t = ms[i].trainIdx;
+            Track tr;
+            const auto old = prev.tid[q] >= 0 ? tracks.find(prev.tid[q]) : tracks.end();
+            if (old != tracks.end()) {
+                tr = old->second;
+            } else {
+                tr.T0 = prev.T_cw;
+                tr.obs.emplace_back(prev.uid, prev.norm[q]);
+            }
+            tr.obs.emplace_back(cur.uid, cur.norm[t]);
+            cv::Vec3d X;
+            const int res = triangulateTrack(tr, cur, t, X);
+            if (res == 0) {
+                cur.pt3d[t] = cv::Point3d(X[0], X[1], X[2]);
+                cur.has3d[t] = 1;
+                if (windowMode()) {
+                    const int id = next_wid++;
+                    wlandmarks[id] = cur.pt3d[t];
+                    cur.wid[t] = id;
+                    for (const auto& o : tr.obs) recordWin(o.first, id, o.second);
+                }
+            } else if (res == 1 && static_cast<int>(tr.obs.size()) <= opt.track_max_obs) {
+                cur.tid[t] = next_tid;
+                next[next_tid++] = std::move(tr);
+            }
+        }
+        tracks.swap(next);
+    }
+
     // ------------------------------------------------------ initialization --
     // `ref` has the pose of the map frame it starts from (identity at first,
     // the last known pose after a loss, so the world frame is kept).
@@ -275,6 +365,7 @@ struct MonoOdometry::Impl {
             pushWin(ref_frame->uid, ref.T_cw, ref.t);
             pushWin(cur.uid, cur.T_cw, cur.t);
         }
+        tracks.clear();
         const int count = triangulate(ref, cur, ms, sel, opt.init_min_tri_angle_deg);
         if (count < opt.init_min_points) {
             r.status = "init: not enough parallax";
@@ -524,6 +615,7 @@ struct MonoOdometry::Impl {
                 initialized = false;
                 prev_frame.reset();
                 clearWindowMap();
+                tracks.clear();
                 kf.reset();
                 kf_pose.reset();
                 pose_n1 = pose_n2 = std::nullopt;
@@ -571,7 +663,11 @@ struct MonoOdometry::Impl {
                 fresh.push_back(static_cast<int>(i));
             }
         }
-        triangulate(prev, cur, ms, fresh, opt.tri_min_angle_deg);
+        if (ba_recording || opt.track_max_obs <= 0) {
+            triangulate(prev, cur, ms, fresh, opt.tri_min_angle_deg);
+        } else {
+            triangulateWithTracks(prev, cur, ms, fresh);
+        }
         if (windowMode() && r.pose_updated) windowAdjust(cur, r);
         if (opt.kalman && r.pose_updated) kalmanUpdate(cur, r);
 
@@ -923,6 +1019,8 @@ struct MonoOdometry::Impl {
     double focal = 1.0;
     cv::Mat K, distCoeffs;
     cv::Ptr<cv::ORB> orb;
+    std::unordered_map<int, Track> tracks;  // features waiting for a triangulation angle
+    int next_tid = 0;
     cv::Ptr<cv::SIFT> sift;
     cv::Ptr<cv::BFMatcher> matcher, matcher_l2;
 
