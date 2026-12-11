@@ -1307,6 +1307,15 @@ private fun buildReport(
       lines += "  IMU-ready keyframes ${ready.size}, IMU scale (median) %.4f; positions x scale: ".format(s) +
         (a?.let { "ATE RMSE %.3f m, fitted scale %.4f (1.0 = IMU scale matches the ground truth)".format(it.rmse, it.scale) }
           ?: "no alignment")
+      val rigid = TrajectoryEvaluator.align(
+        ready.flatMap { p -> p.est.map { it * s } }.toDoubleArray(),
+        ready.flatMap { it.gt!!.asList() }.toDoubleArray(),
+        fixScale = true,
+      )
+      if (rigid != null) {
+        lines += "  metric ATE (scale fixed to the IMU scale, rotation + translation only): " +
+          "RMSE %.3f m (mean %.3f, median %.3f, max %.3f)".format(rigid.rmse, rigid.mean, rigid.median, rigid.max)
+      }
     }
   }
 

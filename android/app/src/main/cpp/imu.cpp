@@ -172,6 +172,28 @@ ImuInitResult initializeImu(const ImuInitInput& in, const std::deque<ImuSample>&
         return res;
     }
 
+    // Excitation: the scale is only observable if the acceleration changes (VINS-Mono check).
+    {
+        std::vector<Vec3> a;
+        for (int k = 0; k + 1 < n; ++k) {
+            const Preintegration pre = preintegrate(buf, in.t[k], in.t[k + 1], bg, Vec3::Zero(), noise);
+            if (pre.valid && pre.dt > 1e-3) a.push_back(R_wb[k] * pre.dv / pre.dt);
+        }
+        Vec3 mean = Vec3::Zero();
+        for (const Vec3& v : a) mean += v;
+        if (!a.empty()) mean /= static_cast<double>(a.size());
+        double var = 0;
+        for (const Vec3& v : a) var += (v - mean).squaredNorm();
+        res.excitation = a.empty() ? 0.0 : std::sqrt(var / static_cast<double>(a.size()));
+        if (res.excitation < in.min_excitation) {
+            char t[96];
+            std::snprintf(t, sizeof t, "not enough excitation (%.2f < %.2f m/s^2)", res.excitation,
+                          in.min_excitation);
+            res.message = t;
+            return res;
+        }
+    }
+
     // 2. velocities, gravity and scale: linear least squares.
     const int cols = 3 * n + 4;
     Eigen::MatrixXd M = Eigen::MatrixXd::Zero(6 * (n - 1), cols);

@@ -502,6 +502,9 @@ struct MonoOdometry::Impl {
         }
         std::nth_element(norms.begin(), norms.begin() + norms.size() / 2, norms.end());
         r.median_disp_px = norms[norms.size() / 2];
+        if (opt.use_imu && opt.kf_max_dt > 0 && cur.t >= 0 && kf.t >= 0 && cur.t - kf.t > opt.kf_max_dt) {
+            return true;  // long interval: the IMU preintegration gets inaccurate
+        }
         return r.median_disp_px >= opt.kf_min_median_px;
     }
 
@@ -775,7 +778,7 @@ struct MonoOdometry::Impl {
                       static_cast<int>(window.size()), static_cast<int>(ids.size()), res.rmse_before,
                       res.rmse_after);
         commitWindow(cur, r, text);
-        if (opt.use_imu && !imu_ready) tryInitImu(r);
+        if (opt.use_imu && !imu_ready) tryInitImu(cur, r);
     }
 
     // The refined pose of `cur` replaces the PnP one, its 3D points are updated.
@@ -807,13 +810,44 @@ struct MonoOdometry::Impl {
     }
 
     // Scale, gravity, velocities and gyro bias of the window from the visual poses and the IMU.
-    void tryInitImu(FrameResult& r) {
+    // Scales the whole map (poses, points, history) by s, about the world origin.
+    void rescaleMap(Frame& cur, double s) {
+        auto scaleT = [s](cv::Matx44d& T) {
+            T(0, 3) *= s;
+            T(1, 3) *= s;
+            T(2, 3) *= s;
+        };
+        for (auto& f : window) scaleT(f.T_cw);
+        for (auto& [id, X] : wlandmarks) X *= s;
+        scaleT(cur.T_cw);
+        for (std::size_t i = 0; i < cur.pt3d.size(); ++i) {
+            if (cur.has3d[i]) cur.pt3d[i] *= s;
+        }
+        if (prev_frame) {
+            scaleT(prev_frame->T_cw);
+            for (std::size_t i = 0; i < prev_frame->pt3d.size(); ++i) {
+                if (prev_frame->has3d[i]) prev_frame->pt3d[i] *= s;
+            }
+        }
+        for (auto& [id, tr] : tracks) scaleT(tr.T0);
+        scaleT(last_T_cw);
+        for (auto* p : {&pose_n1, &pose_n2}) {
+            if (*p) {
+                cv::Matx44d T = **p;
+                scaleT(T);
+                *p = T;
+            }
+        }
+    }
+
+    void tryInitImu(Frame& cur, FrameResult& r) {
         if (imu_buf.size() < 10 || window.size() < static_cast<std::size_t>(std::max(opt.window_size, 4)) ||
             !windowHasTimes()) {
             return;
         }
         ImuInitInput ii;
         ii.ext = imu_ext;
+        ii.min_excitation = opt.imu_min_excitation;
         for (const auto& f : window) {
             ii.T_cw.push_back(f.T_cw);
             ii.t.push_back(f.t);
@@ -826,6 +860,10 @@ struct MonoOdometry::Impl {
             return;
         }
         imu_scale = res.scale;
+        if (opt.imu_metric) {
+            rescaleMap(cur, res.scale);
+            imu_scale = 1.0;
+        }
         imu_gdir = res.gravity.normalized();
         for (std::size_t k = 0; k < window.size(); ++k) {
             window[k].v = res.velocity[k];
@@ -853,6 +891,9 @@ struct MonoOdometry::Impl {
         vin.scale = imu_scale;
         vin.gravity_dir = imu_gdir;
         vin.num_fixed = 2;
+        vin.fix_scale = opt.imu_metric;
+        vin.prior_sigma_bg = opt.imu_prior_sigma_bg;
+        vin.prior_sigma_ba = opt.imu_prior_sigma_ba;
         for (std::size_t k = 0; k < window.size(); ++k) {
             vin.v.push_back(window[k].v);
             vin.bg.push_back(window[k].bg);

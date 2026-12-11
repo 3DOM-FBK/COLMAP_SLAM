@@ -101,6 +101,14 @@ struct OdometryOptions {
     // Until the IMU is initialized (scale, gravity, biases from a full window) the visual-only
     // adjustment runs.
     bool use_imu = false;
+    // At the IMU initialization the whole map is scaled to metres and the scale is kept fixed
+    // (a metric map keeps the IMU consistent), instead of a free scale per window.
+    bool imu_metric = true;
+    double imu_min_excitation = 0.25;  // m/s^2, see ImuInitInput
+    double imu_prior_sigma_bg = 2e-3;  // rad/s, prior of the oldest keyframe's biases
+    double imu_prior_sigma_ba = 2e-2;  // m/s^2
+    // With the IMU: a keyframe at least every kf_max_dt seconds (0: only the parallax gate).
+    double kf_max_dt = 0.5;
     ImuNoise imu_noise;
     cv::Matx44d imu_T_bc = cv::Matx44d::eye();
     // Constant-velocity Kalman filter of the output pose (see pose_filter.h). The filtered

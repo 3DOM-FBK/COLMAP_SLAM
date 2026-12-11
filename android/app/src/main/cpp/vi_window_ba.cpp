@@ -120,13 +120,14 @@ struct BiasWalk {
 
 // Weak prior on the biases of the oldest keyframe.
 struct BiasPrior {
-    BiasPrior(double wg, double wa) : wg_(wg), wa_(wa) {}
+    BiasPrior(const std::array<double, 6>& b0, double wg, double wa) : b0_(b0), wg_(wg), wa_(wa) {}
     template <typename T>
     bool operator()(const T* b, T* res) const {
-        for (int k = 0; k < 3; ++k) res[k] = b[k] * T(wg_);
-        for (int k = 3; k < 6; ++k) res[k] = b[k] * T(wa_);
+        for (int k = 0; k < 3; ++k) res[k] = (b[k] - T(b0_[k])) * T(wg_);
+        for (int k = 3; k < 6; ++k) res[k] = (b[k] - T(b0_[k])) * T(wa_);
         return true;
     }
+    std::array<double, 6> b0_;
     double wg_, wa_;
 };
 
@@ -198,13 +199,17 @@ ViWindowResult solveViWindow(const ViWindowInput& in) {
                                  nullptr, bias[k].data(), bias[k + 1].data());
     }
     problem.AddResidualBlock(new ceres::AutoDiffCostFunction<BiasPrior, 6, 6>(
-                                 new BiasPrior(1.0 / 0.05, 1.0 / 0.5)),
+                                 new BiasPrior(bias[0], 1.0 / in.prior_sigma_bg, 1.0 / in.prior_sigma_ba)),
                              nullptr, bias[0].data());
     const int fixed = std::min<int>(in.num_fixed, static_cast<int>(n));
     for (int k = 0; k < fixed; ++k) {
         if (problem.HasParameterBlock(poses[k].data())) problem.SetParameterBlockConstant(poses[k].data());
     }
-    problem.SetParameterLowerBound(&scale, 0, 1e-3);
+    if (in.fix_scale) {
+        problem.SetParameterBlockConstant(&scale);
+    } else {
+        problem.SetParameterLowerBound(&scale, 0, 1e-3);
+    }
     problem.SetManifold(gdir, new ceres::SphereManifold<3>());
 
     ceres::Solver::Options options;

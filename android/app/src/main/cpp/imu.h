@@ -64,6 +64,9 @@ struct ImuInitInput {
     std::vector<cv::Matx44d> T_cw;  // keyframe poses of the visual map (map units), oldest first
     std::vector<double> t;          // keyframe times (s)
     ImuExtrinsics ext;
+    // Minimum excitation: standard deviation (m/s^2) of the world-frame specific force over the
+    // intervals (VINS-Mono uses 0.25). 0 = no check.
+    double min_excitation = 0.0;
 };
 
 struct ImuInitResult {
@@ -72,6 +75,7 @@ struct ImuInitResult {
     Eigen::Vector3d gravity = Eigen::Vector3d::Zero();  // in the world (first camera) frame
     Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
     std::vector<Eigen::Vector3d> velocity;  // metric, world frame, per keyframe
+    double excitation = 0;  // see ImuInitInput::min_excitation
     std::string message;
 };
 

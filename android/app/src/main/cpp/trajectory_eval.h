@@ -17,6 +17,8 @@ struct AlignResult {
 // Umeyama similarity alignment (rotation, translation and scale, the scale of a
 // monocular trajectory is arbitrary) of `est` onto `gt`, same order and length.
 // Needs at least 3 points that are not on a line (ok = false otherwise).
-AlignResult alignSim3(const std::vector<cv::Point3d>& est, const std::vector<cv::Point3d>& gt);
+// fix_scale: rigid alignment only (scale = 1), for metric trajectories.
+AlignResult alignSim3(const std::vector<cv::Point3d>& est, const std::vector<cv::Point3d>& gt,
+                     bool fix_scale = false);
 
 }  // namespace cslam

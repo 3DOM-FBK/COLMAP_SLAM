@@ -31,6 +31,11 @@ struct ViWindowInput {
     Eigen::Vector3d gravity_dir = Eigen::Vector3d(0, 1, 0);  // unit
     double gravity_norm = 9.81;
     int num_fixed = 2;
+    // Metric map: the scale stays at `scale` (1 after the map was made metric at the IMU init).
+    bool fix_scale = false;
+    // Prior on the biases of the oldest keyframe, centred on their current values (std dev).
+    double prior_sigma_bg = 2e-3;  // rad/s
+    double prior_sigma_ba = 2e-2;  // m/s^2
     std::vector<cv::Point3d> points;
     std::vector<WindowObs> observations;
     double focal = 1.0;

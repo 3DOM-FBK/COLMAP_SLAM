@@ -5,7 +5,8 @@
 
 namespace cslam {
 
-AlignResult alignSim3(const std::vector<cv::Point3d>& est, const std::vector<cv::Point3d>& gt) {
+AlignResult alignSim3(const std::vector<cv::Point3d>& est, const std::vector<cv::Point3d>& gt,
+                     bool fix_scale) {
     AlignResult res;
     const std::size_t n = est.size();
     if (n < 3 || gt.size() != n) return res;
@@ -36,7 +37,8 @@ AlignResult alignSim3(const std::vector<cv::Point3d>& est, const std::vector<cv:
     cv::Matx33d S = cv::Matx33d::eye();
     if (cv::determinant(U) * cv::determinant(Vt) < 0) S(2, 2) = -1;  // proper rotation
     const cv::Matx33d R = cv::Matx33d(U) * S * cv::Matx33d(Vt);
-    const double scale = (w.at<double>(0) + w.at<double>(1) + S(2, 2) * w.at<double>(2)) / var_e;
+    const double scale =
+        fix_scale ? 1.0 : (w.at<double>(0) + w.at<double>(1) + S(2, 2) * w.at<double>(2)) / var_e;
     const cv::Vec3d t = mu_g - scale * (R * mu_e);
 
     std::vector<double> err(n);

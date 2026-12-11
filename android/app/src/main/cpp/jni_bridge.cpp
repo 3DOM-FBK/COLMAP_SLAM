@@ -255,7 +255,7 @@ JNIEXPORT jintArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativePrevi
 // Sim3 alignment of estimated positions onto ground truth positions (x y z, interleaved).
 // Returns [ok, scale, rmse, mean, median, max, count].
 JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_TrajectoryEvaluator_nativeAlign(
-    JNIEnv* env, jobject, jdoubleArray est, jdoubleArray gt) {
+    JNIEnv* env, jobject, jdoubleArray est, jdoubleArray gt, jboolean fixScale) {
     const jsize n = env->GetArrayLength(est) / 3;
     if (env->GetArrayLength(gt) / 3 != n) return nullptr;
     std::vector<double> e(3 * static_cast<size_t>(n)), g(3 * static_cast<size_t>(n));
@@ -266,7 +266,7 @@ JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_TrajectoryEvaluator_nat
         pe.emplace_back(e[3 * i], e[3 * i + 1], e[3 * i + 2]);
         pg.emplace_back(g[3 * i], g[3 * i + 1], g[3 * i + 2]);
     }
-    const cslam::AlignResult a = cslam::alignSim3(pe, pg);
+    const cslam::AlignResult a = cslam::alignSim3(pe, pg, fixScale == JNI_TRUE);
     const double v[7] = {a.ok ? 1.0 : 0.0, a.scale, a.rmse, a.mean, a.median, a.max,
                          static_cast<double>(a.count)};
     jdoubleArray out = env->NewDoubleArray(7);
