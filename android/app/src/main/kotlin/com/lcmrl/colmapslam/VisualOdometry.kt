@@ -72,20 +72,26 @@ data class FrameResult(
 /**
  * IMU configuration. [tBodyCamera]: row-major 4x4 pose of the camera in the IMU (body) frame
  * (EuRoC: T_BS of cam0). Noise densities: gyro (rad/s/sqrt(Hz)), gyro bias walk, accelerometer
- * (m/s^2/sqrt(Hz)), accelerometer bias walk. The defaults are the EuRoC values inflated ~10x.
+ * (m/s^2/sqrt(Hz)), accelerometer bias walk. The defaults were tuned on EuRoC MH_01_easy (see ImuNoise).
  */
 class ImuConfig(
-  val tBodyCamera: DoubleArray,
-  val gyroNoise: Double = 1.7e-3,
-  val gyroWalk: Double = 1.9e-4,
-  val accNoise: Double = 2.0e-2,
-  val accWalk: Double = 3.0e-3,
+  /** Null: the camera-IMU pose is unknown, its rotation is estimated online (lever arm taken as 0). */
+  val tBodyCamera: DoubleArray? = null,
+  val gyroNoise: Double = 5.0e-4,
+  val gyroWalk: Double = 6.0e-5,
+  val accNoise: Double = 6.0e-3,
+  val accWalk: Double = 1.0e-3,
 ) {
   init {
-    require(tBodyCamera.size == 16) { "tBodyCamera must have 16 values" }
+    require(tBodyCamera == null || tBodyCamera.size == 16) { "tBodyCamera must have 16 values" }
   }
 
-  internal fun toArray() = tBodyCamera + doubleArrayOf(gyroNoise, gyroWalk, accNoise, accWalk)
+  internal fun toArray(): DoubleArray {
+    val identity = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    return (tBodyCamera ?: identity) + doubleArrayOf(
+      gyroNoise, gyroWalk, accNoise, accWalk, if (tBodyCamera == null) 1.0 else 0.0,
+    )
+  }
 }
 
 /** Result of [VisualOdometry.calibrate]. [ok] false: nothing usable, see [message]. */

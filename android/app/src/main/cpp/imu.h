@@ -29,10 +29,12 @@ struct ImuSample {
 // Continuous-time noise densities (EuRoC imu0: 1.7e-4, 1.9e-5, 2.0e-3, 3.0e-3), already
 // inflated by the caller if wanted.
 struct ImuNoise {
-    double gyro = 1.7e-3;        // rad/s/sqrt(Hz)
-    double gyro_walk = 1.9e-4;   // rad/s^2/sqrt(Hz)
-    double acc = 2.0e-2;         // m/s^2/sqrt(Hz)
-    double acc_walk = 3.0e-3;    // m/s^3/sqrt(Hz)
+    // EuRoC values inflated ~3x (gyro, gyro walk, accel) and 1/3 for the accel walk: tuned on
+    // EuRoC MH_01_easy; 10x inflation was too loose, the plain datasheet values unstable.
+    double gyro = 5.0e-4;        // rad/s/sqrt(Hz)
+    double gyro_walk = 6.0e-5;   // rad/s^2/sqrt(Hz)
+    double acc = 6.0e-3;         // m/s^2/sqrt(Hz)
+    double acc_walk = 1.0e-3;    // m/s^3/sqrt(Hz)
 };
 
 struct Preintegration {

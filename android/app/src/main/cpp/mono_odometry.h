@@ -104,6 +104,12 @@ struct OdometryOptions {
     // At the IMU initialization the whole map is scaled to metres and the scale is kept fixed
     // (a metric map keeps the IMU consistent), instead of a free scale per window.
     bool imu_metric = true;
+    // Camera-IMU extrinsics unknown: imu_T_bc is ignored, the rotation between the two is
+    // estimated from the visual and gyro rotations (hand-eye, as VINS-Mono) before the IMU
+    // initialization; the translation (lever arm) is taken as zero.
+    bool imu_extrinsics_unknown = false;
+    int ext_min_pairs = 25;     // keyframe pairs needed
+    double ext_min_sv = 0.25;   // second smallest singular value: rotation excitation
     double imu_min_excitation = 0.25;  // m/s^2, see ImuInitInput
     double imu_prior_sigma_bg = 2e-3;  // rad/s, prior of the oldest keyframe's biases
     double imu_prior_sigma_ba = 2e-2;  // m/s^2

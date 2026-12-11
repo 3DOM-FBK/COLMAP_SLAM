@@ -10,6 +10,7 @@
 #include <jni.h>
 
 #include <android/log.h>
+#include <algorithm>
 #include <opencv2/imgcodecs.hpp>
 
 #include "calibration_sfm.h"
@@ -108,8 +109,9 @@ JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
         o.use_sift = sift == JNI_TRUE;
         // imuParams (optional): T_bc row-major (16), gyro noise, gyro walk, accel noise, accel walk.
         if (imuParams && env->GetArrayLength(imuParams) >= 20) {
-            double m[20];
-            env->GetDoubleArrayRegion(imuParams, 0, 20, m);
+            double m[21] = {0};
+            env->GetDoubleArrayRegion(imuParams, 0, std::min<jsize>(21, env->GetArrayLength(imuParams)), m);
+            o.imu_extrinsics_unknown = m[20] > 0.5;  // 21st value: 1 = camera-IMU pose unknown
             o.use_imu = true;
             for (int i = 0; i < 4; ++i) {
                 for (int j = 0; j < 4; ++j) o.imu_T_bc(i, j) = m[4 * i + j];

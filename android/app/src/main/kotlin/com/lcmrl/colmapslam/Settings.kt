@@ -32,6 +32,8 @@ data class RunSettings(
   val useImu: Boolean = true,
   /** Reject PnP poses far from the constant-velocity prediction (replaced by the prediction). */
   val motionCheck: Boolean = false,
+  /** IMU: camera-IMU pose known (dataset/extrinsics.txt) or estimated online (rotation only). */
+  val imuExtrinsicsKnown: Boolean = true,
   /** Constant-velocity Kalman filter on the reported pose. */
   val kalman: Boolean = false,
 ) {
@@ -52,6 +54,7 @@ class SettingsStore(context: Context) {
     windowSize = prefs.getInt("windowSize", 10),
     useImu = prefs.getBoolean("useImu", true),
     motionCheck = prefs.getBoolean("motionCheck", false),
+    imuExtrinsicsKnown = prefs.getBoolean("imuExtrinsicsKnown", true),
     kalman = prefs.getBoolean("kalman", false),
   ).normalized()
 
@@ -63,6 +66,7 @@ class SettingsStore(context: Context) {
       .putInt("windowSize", s.windowSize)
       .putBoolean("useImu", s.useImu)
       .putBoolean("motionCheck", s.motionCheck)
+      .putBoolean("imuExtrinsicsKnown", s.imuExtrinsicsKnown)
       .putBoolean("kalman", s.kalman)
       .apply()
   }

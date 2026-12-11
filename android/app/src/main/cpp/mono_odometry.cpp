@@ -110,6 +110,8 @@ struct MonoOdometry::Impl {
         matcher_l2 = cv::BFMatcher::create(cv::NORM_L2, false);
         ba_recording = opt.self_calibrate;
         imu_ext = ImuExtrinsics::fromBodyToCamera(opt.imu_T_bc);
+        ext_ready = !opt.imu_extrinsics_unknown;
+        if (opt.imu_extrinsics_unknown) imu_ext = ImuExtrinsics();  // identity until estimated
         imu_noise = opt.imu_noise;
     }
 
@@ -778,7 +780,13 @@ struct MonoOdometry::Impl {
                       static_cast<int>(window.size()), static_cast<int>(ids.size()), res.rmse_before,
                       res.rmse_after);
         commitWindow(cur, r, text);
-        if (opt.use_imu && !imu_ready) tryInitImu(cur, r);
+        if (opt.use_imu && !imu_ready) {
+            if (!ext_ready) {
+                collectRotationPair();
+                estimateExtrinsicRotation(r);
+            }
+            if (ext_ready) tryInitImu(cur, r);
+        }
     }
 
     // The refined pose of `cur` replaces the PnP one, its 3D points are updated.
@@ -810,6 +818,88 @@ struct MonoOdometry::Impl {
     }
 
     // Scale, gravity, velocities and gyro bias of the window from the visual poses and the IMU.
+    // ------------------------------------- unknown camera-IMU rotation --
+    static Eigen::Matrix4d quatLeft(const Eigen::Quaterniond& q) {
+        Eigen::Matrix4d m;
+        const double w = q.w(), x = q.x(), y = q.y(), z = q.z();
+        m << w, -x, -y, -z, x, w, -z, y, y, z, w, -x, z, -y, x, w;
+        return m;
+    }
+    static Eigen::Matrix4d quatRight(const Eigen::Quaterniond& q) {
+        Eigen::Matrix4d m;
+        const double w = q.w(), x = q.x(), y = q.y(), z = q.z();
+        m << w, -x, -y, -z, x, w, z, -y, y, -z, w, x, z, y, -x, w;
+        return m;
+    }
+    static Eigen::Matrix3d rotationOf(const cv::Matx44d& T) {
+        Eigen::Matrix3d R;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) R(i, j) = T(i, j);
+        }
+        return R;
+    }
+
+    // Stores the relative rotation of the last two window keyframes seen by the camera (visual
+    // poses) and by the gyroscope (integrated, bias ignored).
+    void collectRotationPair() {
+        if (window.size() < 2) return;
+        const WinFrame& a = window[window.size() - 2];
+        const WinFrame& b = window.back();
+        if (b.uid == rot_pair_uid) return;
+        rot_pair_uid = b.uid;
+        if (a.t < 0 || b.t <= a.t) return;
+        const Preintegration pre = preintegrate(imu_buf, a.t, b.t, Eigen::Vector3d::Zero(),
+                                                Eigen::Vector3d::Zero(), imu_noise);
+        if (!pre.valid) return;
+        const Eigen::Matrix3d dRc = rotationOf(a.T_cw) * rotationOf(b.T_cw).transpose();
+        rot_pairs.push_back({Eigen::Quaterniond(dRc).normalized(), Eigen::Quaterniond(pre.dR).normalized()});
+        if (rot_pairs.size() > 300) rot_pairs.erase(rot_pairs.begin());
+    }
+
+    // R_cb dR_b = dR_c R_cb for every pair -> (R(q_b) - L(q_c)) q_cb = 0, robust re-weighting.
+    void estimateExtrinsicRotation(FrameResult& r) {
+        const int n = static_cast<int>(rot_pairs.size());
+        if (n < opt.ext_min_pairs) return;
+        Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+        Eigen::Vector4d sv = Eigen::Vector4d::Zero();
+        for (int iter = 0; iter < 4; ++iter) {
+            Eigen::MatrixXd A(4 * n, 4);
+            const Eigen::Matrix3d Rcb = q.toRotationMatrix();
+            for (int i = 0; i < n; ++i) {
+                double w = 1.0;
+                if (iter > 0) {
+                    const Eigen::Matrix3d e = (Rcb * rot_pairs[i].qb.toRotationMatrix() * Rcb.transpose()).transpose() *
+                                              rot_pairs[i].qc.toRotationMatrix();
+                    const double err = Eigen::AngleAxisd(e).angle();
+                    w = err < 0.087 ? 1.0 : 0.087 / err;
+                }
+                A.block<4, 4>(4 * i, 0) = w * (quatRight(rot_pairs[i].qb) - quatLeft(rot_pairs[i].qc));
+            }
+            Eigen::JacobiSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeFullV);
+            const Eigen::Vector4d v = svd.matrixV().col(3);
+            q = Eigen::Quaterniond(v(0), v(1), v(2), v(3)).normalized();
+            sv = svd.singularValues();
+        }
+        if (sv(2) < opt.ext_min_sv) return;  // not enough rotation excitation yet
+        std::vector<double> errs;
+        const Eigen::Matrix3d Rcb = q.toRotationMatrix();
+        for (const auto& p : rot_pairs) {
+            const Eigen::Matrix3d e = (Rcb * p.qb.toRotationMatrix() * Rcb.transpose()).transpose() *
+                                      p.qc.toRotationMatrix();
+            errs.push_back(Eigen::AngleAxisd(e).angle());
+        }
+        std::nth_element(errs.begin(), errs.begin() + errs.size() / 2, errs.end());
+        const double median_deg = errs[errs.size() / 2] * kRad2Deg;
+        if (median_deg > 5.0) return;  // inconsistent: wait for more data
+        imu_ext.R_cb = Rcb;
+        imu_ext.t_cb = Eigen::Vector3d::Zero();
+        ext_ready = true;
+        char text[160];
+        std::snprintf(text, sizeof text, " [IMU-camera rotation estimated from %d pairs, residual %.2f deg, sv %.2f]",
+                      n, median_deg, sv(2));
+        r.status += text;
+    }
+
     // Scales the whole map (poses, points, history) by s, about the world origin.
     void rescaleMap(Frame& cur, double s) {
         auto scaleT = [s](cv::Matx44d& T) {
@@ -1090,6 +1180,12 @@ struct MonoOdometry::Impl {
     // IMU (visual-inertial window adjustment).
     std::deque<ImuSample> imu_buf;
     ImuExtrinsics imu_ext;
+    bool ext_ready = true;  // false while the camera-IMU rotation is being estimated
+    struct RotPair {
+        Eigen::Quaterniond qc, qb;  // camera / gyro relative rotation between two keyframes
+    };
+    std::vector<RotPair> rot_pairs;
+    int rot_pair_uid = -1;
     ImuNoise imu_noise;
     bool imu_ready = false;
     double imu_scale = 1.0;  // metric = imu_scale * map units

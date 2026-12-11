@@ -178,6 +178,7 @@ private fun settingsFromOptions(dir: File, solverLabel: String?): RunSettings {
     windowSize = o["window_size"]?.toIntOrNull() ?: 10,
     useImu = o["use_imu"] != "0",
     motionCheck = o["motion_check"] == "1",
+    imuExtrinsicsKnown = o["imu_extrinsics"] != "unknown",
     kalman = o["kalman"] == "1",
   ).normalized()
 }
@@ -307,6 +308,22 @@ private fun SetupScreen(
           } else {
             "Needs the windowed BA."
           },
+          style = MaterialTheme.typography.bodySmall,
+        )
+      }
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      Switch(
+        checked = settings.imuExtrinsicsKnown,
+        enabled = ba && settings.useImu,
+        onCheckedChange = { onChange(settings.copy(imuExtrinsicsKnown = it)) },
+      )
+      Column {
+        Text("IMU-camera pose known", style = MaterialTheme.typography.titleMedium)
+        Text(
+          "Off: the rotation between IMU and camera is estimated while running (lever arm taken as zero). " +
+            "On: dataset/extrinsics.txt is used.",
           style = MaterialTheme.typography.bodySmall,
         )
       }
@@ -970,13 +987,16 @@ private suspend fun runSequence(
   val imuSamples = if (!settings.useImu) emptyList() else loadImu(File(dir, "imu.txt"))
   val extrinsics = File(dir, "extrinsics.txt").takeIf { it.exists() }
     ?.readText()?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
-  val imu = if (solver == Solver.WINDOW_BA && imuSamples.isNotEmpty() && extrinsics?.size == 16) {
+  // Known camera-IMU pose: extrinsics.txt and the switch of the start window; otherwise the
+  // rotation between the two is estimated online and the lever arm is taken as zero.
+  val knownExtrinsics = if (settings.imuExtrinsicsKnown && extrinsics?.size == 16) extrinsics else null
+  val imu = if (solver == Solver.WINDOW_BA && imuSamples.isNotEmpty()) {
     ImuConfig(
-      extrinsics.toDoubleArray(),
-      gyroNoise = options["imu_gyro_noise"]?.toDoubleOrNull() ?: 1.7e-3,
-      gyroWalk = options["imu_gyro_walk"]?.toDoubleOrNull() ?: 1.9e-4,
-      accNoise = options["imu_acc_noise"]?.toDoubleOrNull() ?: 2.0e-2,
-      accWalk = options["imu_acc_walk"]?.toDoubleOrNull() ?: 3.0e-3,
+      knownExtrinsics?.toDoubleArray(),
+      gyroNoise = options["imu_gyro_noise"]?.toDoubleOrNull() ?: 5.0e-4,
+      gyroWalk = options["imu_gyro_walk"]?.toDoubleOrNull() ?: 6.0e-5,
+      accNoise = options["imu_acc_noise"]?.toDoubleOrNull() ?: 6.0e-3,
+      accWalk = options["imu_acc_walk"]?.toDoubleOrNull() ?: 1.0e-3,
     )
   } else {
     null
