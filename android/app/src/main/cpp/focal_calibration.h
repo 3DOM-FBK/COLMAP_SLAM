@@ -30,6 +30,7 @@ struct BaInput {
     double focal0 = 0;                  // initial focal length (pixels)
     double k1_0 = 0, k2_0 = 0;          // initial radial distortion
     bool refine_distortion = true;      // false: k1, k2 stay at their initial values
+    bool refine_focal = true;           // false: f, k1, k2 all stay at their initial values
     double cx = 0, cy = 0;              // principal point (pixels), kept fixed
 };
 

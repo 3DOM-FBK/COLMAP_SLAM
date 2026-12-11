@@ -34,8 +34,10 @@ class SfmCalibrator(
   /** Starting intrinsics (only the focal length and k1, k2 are used). */
   start: Calibration,
   rounds: Int = 3,
+  /** Keep f, k1, k2 at the starting values (only the reprojection error is measured). */
+  fixIntrinsics: Boolean = false,
 ) : AutoCloseable {
-  private var handle: Long = nativeCreate(width, height, start.fx, start.k1, start.k2, rounds)
+  private var handle: Long = nativeCreate(width, height, start.fx, start.k1, start.k2, rounds, fixIntrinsics)
 
   /** ORB features computed natively. */
   fun addImageOrb(gray: ByteArray, width: Int, height: Int, rowStride: Int, numFeatures: Int) =
@@ -67,7 +69,7 @@ class SfmCalibrator(
   }
 
   private external fun nativeCreate(
-    width: Int, height: Int, f0: Double, k1: Double, k2: Double, rounds: Int,
+    width: Int, height: Int, f0: Double, k1: Double, k2: Double, rounds: Int, fixIntrinsics: Boolean,
   ): Long
 
   private external fun nativeDestroy(handle: Long)

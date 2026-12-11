@@ -88,7 +88,7 @@ struct OdometryOptions {
     int pnp_min_inliers = 8;  // as abs_pose_min_num_inliers in config/config_*.yaml
     int max_lost_frames = 5;  // then the map is re-initialized
     double tri_max_error_px = 2.0;
-    double tri_min_angle_deg = 0.0;  // as filter_min_tri_angle in config/config_*.yaml
+    double tri_min_angle_deg = 1.5;  // as filter_min_tri_angle in config/config_*.yaml
     // constant-velocity check
     bool motion_check = true;
     double cv_max_rotation_deg = 10.0;

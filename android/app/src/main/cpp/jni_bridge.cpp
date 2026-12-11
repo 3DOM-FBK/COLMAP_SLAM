@@ -281,7 +281,8 @@ struct SfmHandle {
 };
 
 JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeCreate(
-    JNIEnv*, jobject, jint width, jint height, jdouble f0, jdouble k1, jdouble k2, jint rounds) {
+    JNIEnv*, jobject, jint width, jint height, jdouble f0, jdouble k1, jdouble k2, jint rounds,
+    jboolean fixIntrinsics) {
     cslam::SfmCalibrationOptions o;
     o.image_width = width;
     o.image_height = height;
@@ -289,6 +290,7 @@ JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeCreate(
     o.k1_0 = k1;
     o.k2_0 = k2;
     o.rounds = rounds;
+    o.fix_intrinsics = fixIntrinsics == JNI_TRUE;
     return reinterpret_cast<jlong>(new SfmHandle(o));
 }
 

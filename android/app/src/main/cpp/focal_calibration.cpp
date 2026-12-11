@@ -124,7 +124,9 @@ BaResult refineFocal(const BaInput& in) {
         problem.SetParameterLowerBound(intr, i, -1.5);
         problem.SetParameterUpperBound(intr, i, 1.5);
     }
-    if (!in.refine_distortion) {
+    if (!in.refine_focal) {
+        problem.SetParameterBlockConstant(intr);
+    } else if (!in.refine_distortion) {
         problem.SetManifold(intr, new ceres::SubsetManifold(3, std::vector<int>{1, 2}));
     }
 

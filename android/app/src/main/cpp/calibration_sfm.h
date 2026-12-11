@@ -27,6 +27,9 @@ struct SfmCalibrationOptions {
     double focal0 = 0;           // initial focal length (px)
     double k1_0 = 0, k2_0 = 0;   // initial radial distortion
     int rounds = 3;
+    // true: f, k1, k2 are not refined, they stay at the starting values (the adjustment then only
+    // measures the reprojection error of the reconstruction with those intrinsics).
+    bool fix_intrinsics = false;
     float match_ratio_binary = 0.8f;  // ORB
     float match_ratio_float = 0.85f;  // float descriptors (L2)
     int min_pair_inliers = 30;        // verified matches for a pair to be kept

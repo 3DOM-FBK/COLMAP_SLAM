@@ -55,10 +55,16 @@ object CameraCalibrator {
 
   fun userFile(context: Context) = File(context.getExternalFilesDir(null) ?: context.filesDir, USER_FILE)
 
-  /** The calibration of the user's file, with the size it was made for, or null. */
+  /**
+   * Default calibration of the phone camera video (COLMAP on a recorded sequence, 1280x720),
+   * used until the user runs a calibration: f 851.5 px, k1 0.0137, k2 -0.0123.
+   */
+  val BuiltIn = Calibration(851.468, 851.468, 640.0, 360.0, 0.0137, -0.0123, 0.0, 0.0, 1280, 720)
+
+  /** The calibration of the user's file (or the built-in one without a file), with its size. */
   fun loadUser(context: Context): Calibration? {
     val f = userFile(context)
-    if (!f.exists()) return null
+    if (!f.exists()) return BuiltIn
     val line = f.readLines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
       ?: return null
     val v = line.split(Regex("[\\s,]+")).mapNotNull { it.toDoubleOrNull() }
@@ -79,7 +85,8 @@ object CameraCalibrator {
     val c = loadUser(context)
       ?: return "No calibration yet: a default guess is used (focal length from the device data). " +
         "Press Calibrate camera."
-    return "Calibration: ${c.width}x${c.height}, f %.1f px, k1 %.4f, k2 %.4f (${USER_FILE})".format(
+    val source = if (userFile(context).exists()) USER_FILE else "built-in default, Calibrate camera overrides it"
+    return "Calibration: ${c.width}x${c.height}, f %.1f px, k1 %.4f, k2 %.4f ($source)".format(
       c.fx, c.k1, c.k2,
     )
   }

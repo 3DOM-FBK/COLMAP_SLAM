@@ -11,8 +11,14 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 
-/** A grayscale (Y plane) camera frame. */
-class GrayFrame(val pixels: ByteArray, val width: Int, val height: Int, val stride: Int)
+/** A grayscale (Y plane) camera frame. [timestampNs]: sensor timestamp, 0 if unknown. */
+class GrayFrame(
+  val pixels: ByteArray,
+  val width: Int,
+  val height: Int,
+  val stride: Int,
+  val timestampNs: Long = 0L,
+)
 
 /**
  * Delivers the grayscale frames of the camera (same size as for the odometry) to [onFrame], on a
@@ -66,7 +72,7 @@ class FrameGrabber(
         val stride = plane.rowStride
         val pixels = ByteArray(stride * image.height)
         plane.buffer.get(pixels, 0, minOf(plane.buffer.remaining(), pixels.size))
-        onFrame(GrayFrame(pixels, image.width, image.height, stride))
+        onFrame(GrayFrame(pixels, image.width, image.height, stride, image.timestamp))
       } finally {
         image.close()
       }

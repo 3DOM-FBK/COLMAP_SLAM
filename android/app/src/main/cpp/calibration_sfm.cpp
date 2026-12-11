@@ -376,7 +376,8 @@ struct CalibrationSfm::Impl {
         bin.focal0 = in.f;
         bin.k1_0 = in.k1;
         bin.k2_0 = in.k2;
-        bin.refine_distortion = true;
+        bin.refine_distortion = !opt.fix_intrinsics;
+        bin.refine_focal = !opt.fix_intrinsics;
         bin.cx = in.cx;
         bin.cy = in.cy;
         ba = refineFocal(bin);

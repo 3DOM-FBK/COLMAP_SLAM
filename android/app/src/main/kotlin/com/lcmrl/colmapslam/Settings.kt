@@ -27,6 +27,10 @@ data class RunSettings(
   val windowSize: Int = 10,
   /** Use IMU data if available (simulator: dataset/imu.txt + extrinsics.txt; [Solver.WINDOW_BA] only). */
   val useImu: Boolean = true,
+  /** Reject PnP poses far from the constant-velocity prediction (replaced by the prediction). */
+  val motionCheck: Boolean = false,
+  /** Constant-velocity Kalman filter on the reported pose. */
+  val kalman: Boolean = false,
 ) {
   fun normalized() = copy(
     numFeatures = numFeatures.coerceIn(100, 5000),
@@ -44,6 +48,8 @@ class SettingsStore(context: Context) {
     solver = Solver.fromLabel(prefs.getString("solver", Solver.WINDOW_BA.label)),
     windowSize = prefs.getInt("windowSize", 10),
     useImu = prefs.getBoolean("useImu", true),
+    motionCheck = prefs.getBoolean("motionCheck", false),
+    kalman = prefs.getBoolean("kalman", false),
   ).normalized()
 
   fun save(s: RunSettings) {
@@ -53,6 +59,8 @@ class SettingsStore(context: Context) {
       .putString("solver", s.solver.label)
       .putInt("windowSize", s.windowSize)
       .putBoolean("useImu", s.useImu)
+      .putBoolean("motionCheck", s.motionCheck)
+      .putBoolean("kalman", s.kalman)
       .apply()
   }
 }

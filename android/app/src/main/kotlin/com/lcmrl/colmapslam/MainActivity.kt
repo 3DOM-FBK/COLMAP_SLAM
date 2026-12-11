@@ -1,6 +1,7 @@
 package com.lcmrl.colmapslam
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Bundle
@@ -88,6 +89,29 @@ class MainActivity : ComponentActivity() {
     // adb shell am start -n com.lcmrl.colmapslam/.MainActivity --ez autorun true
     // Optional: --es solver window_ba (default min_solver)
     val autorun = intent.getBooleanExtra("autorun", false)
+    // adb shell am start -n com.lcmrl.colmapslam/.MainActivity --ez recorder_test true
+    // Test of the sequence recorder without the camera: 3 s of synthetic 1280x720 frames at 30 fps
+    // go to <external files dir>/recorder_test/, result in logcat (tag RecorderTest).
+    if (intent.getBooleanExtra("recorder_test", false)) {
+      val dir = File(getExternalFilesDir(null), "recorder_test")
+      Thread {
+        dir.deleteRecursively()
+        val rec = SequenceRecorder(dir)
+        val base = SystemClock.elapsedRealtimeNanos()
+        val t0 = SystemClock.elapsedRealtime()
+        for (i in 0 until 90) {
+          val px = ByteArray(1280 * 720) { k -> ((i * 3 + k) % 251).toByte() }
+          rec.offer(GrayFrame(px, 1280, 720, 1280, base + i * 33_333_333L))
+          Thread.sleep(33)
+        }
+        rec.close()
+        Log.i(
+          "RecorderTest",
+          "90 frames offered in 3 s: saved ${rec.saved.get()}, dropped ${rec.dropped.get()}, " +
+            "files ${dir.list()?.size}, total ${SystemClock.elapsedRealtime() - t0} ms",
+        )
+      }.start()
+    }
     // adb shell am start -n com.lcmrl.colmapslam/.MainActivity --ez ba_check true
     // Self-calibration BA against the COLMAP text model in <external files dir>/colmap/
     // (cameras.txt, images.txt, points3D.txt). Report in logcat, tag BACheck.
@@ -141,7 +165,7 @@ private fun frameInfo(prefix: String, r: FrameResult) =
 
 private enum class Screen { SETUP, RUN }
 
-private enum class StartMode { SIMULATOR, CAMERA, CALIBRATE_AUTO, CALIBRATE_PHOTOS }
+private enum class StartMode { SIMULATOR, CAMERA, CALIBRATE_AUTO, CALIBRATE_PHOTOS, RECORD }
 
 /** Settings for a run started with adb (autorun): dataset/options.txt, solver from the intent. */
 private fun settingsFromOptions(dir: File, solverLabel: String?): RunSettings {
@@ -153,6 +177,8 @@ private fun settingsFromOptions(dir: File, solverLabel: String?): RunSettings {
     solver = Solver.fromLabel(solverLabel),
     windowSize = o["window_size"]?.toIntOrNull() ?: 10,
     useImu = o["use_imu"] != "0",
+    motionCheck = o["motion_check"] == "1",
+    kalman = o["kalman"] == "1",
   ).normalized()
 }
 
@@ -286,6 +312,34 @@ private fun SetupScreen(
       }
     }
 
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      Switch(
+        checked = settings.motionCheck,
+        onCheckedChange = { onChange(settings.copy(motionCheck = it)) },
+      )
+      Column {
+        Text("Motion check", style = MaterialTheme.typography.titleMedium)
+        Text(
+          "Replaces a PnP pose far from the constant-velocity prediction by the prediction.",
+          style = MaterialTheme.typography.bodySmall,
+        )
+      }
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      Switch(
+        checked = settings.kalman,
+        onCheckedChange = { onChange(settings.copy(kalman = it)) },
+      )
+      Column {
+        Text("Kalman filter", style = MaterialTheme.typography.titleMedium)
+        Text(
+          "Constant-velocity filter on the reported pose (the map is not changed).",
+          style = MaterialTheme.typography.bodySmall,
+        )
+      }
+    }
+
     Text("Camera calibration", style = MaterialTheme.typography.titleMedium)
     Text(CameraCalibrator.describeUser(context), style = MaterialTheme.typography.bodySmall)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -304,6 +358,14 @@ private fun SetupScreen(
         "and refine focal length and radial distortion with a bundle adjustment. Keyframes: move the " +
         "phone slowly over a static, textured scene for 30 s. Photos: shoot 20 images yourself. Run " +
         "(camera) always uses the saved calibration (${CameraCalibrator.USER_FILE}).",
+      style = MaterialTheme.typography.bodySmall,
+    )
+
+    Text("Record a sequence", style = MaterialTheme.typography.titleMedium)
+    Button(onClick = { onStart(StartMode.RECORD) }) { Text("Record sequence") }
+    Text(
+      "Saves the camera images (about 15 per second, PNG named by timestamp) with the current " +
+        "calibration in a folder of sequences/ on the phone, to test and debug later with Run simulator.",
       style = MaterialTheme.typography.bodySmall,
     )
 
@@ -435,6 +497,11 @@ private fun OdometryScreen(
       finish("Only ${sel.size} usable images, at least 8 are needed. Nothing saved.")
       return
     }
+    // The images are kept on the phone to check the calibration later (see saveCalibrationImages).
+    status = "Saving the ${sel.size} images..."
+    val imagesDir = withContext(Dispatchers.IO) {
+      saveCalibrationImages(context, sel, camera, start, settings.features.label)
+    }
     var extractor: AlikedExtractor? = null
     try {
       if (settings.features == FeatureType.ALIKED) {
@@ -479,6 +546,13 @@ private fun OdometryScreen(
             "calibrated $stamp: ${r.registered}/${r.images} images, ${r.points} points, " +
               "RMSE %.2f px, ${settings.features.label}".format(r.rmseAfter),
           )
+          runCatching {
+            File(imagesDir, "info.txt").appendText(
+              "Result: f %.2f, k1 %.4f, k2 %.4f, RMSE %.2f px, ${r.registered}/${r.images} images registered, ".format(
+                r.focalPx, r.k1, r.k2, r.rmseAfter,
+              ) + "${r.points} points. ${r.message}\n",
+            )
+          }
           finish(
             "Calibration saved: f = %.1f px (initial %.1f), k1 %.4f, k2 %.4f.\n".format(
               r.focalPx, start.calibration.fx, r.k1, r.k2,
@@ -486,13 +560,18 @@ private fun OdometryScreen(
               "${r.registered}/${r.images} images registered, ${r.verifiedPairs}/${r.pairs} pairs matched, " +
               "${r.tracks} tracks, ${r.points} points, ${r.rounds} rounds, " +
               "reprojection RMSE %.2f px.\n".format(r.rmseAfter) +
-              "Run (camera) now uses it (${CameraCalibrator.userFile(context).path}).",
+              "Run (camera) now uses it (${CameraCalibrator.userFile(context).path}).\n" +
+              "The images are saved in ${imagesDir.path}",
           )
         } else {
+          runCatching {
+            File(imagesDir, "info.txt").appendText("Calibration failed: ${r.message}\n")
+          }
           finish(
             "Calibration failed: ${r.message.ifEmpty { "poor fit" }} (${r.registered}/${r.images} images " +
               "registered, ${r.verifiedPairs}/${r.pairs} pairs matched, RMSE %.2f px). ".format(r.rmseAfter) +
-              "Nothing saved. Take images of a textured static scene with more overlap and try again.",
+              "Nothing saved. Take images of a textured static scene with more overlap and try again.\n" +
+              "The images are saved in ${imagesDir.path}",
           )
         }
       }
@@ -569,6 +648,36 @@ private fun OdometryScreen(
   var photoCamera by remember { mutableStateOf<CameraInfo?>(null) }
   var photoStart by remember { mutableStateOf<CalibrationResult?>(null) }
   val photoTarget = 20
+  val recorderRef = remember { java.util.concurrent.atomic.AtomicReference<SequenceRecorder?>(null) }
+
+  // Camera frames for the live view of the photo / recording screens; while a sequence is being
+  // recorded they also go to the recorder.
+  fun makeGrabber(camera: CameraInfo): FrameGrabber {
+    var lastShown = 0L
+    return FrameGrabber(
+      context, camera,
+      onFrame = { f ->
+        latestFrame.set(f)
+        recorderRef.get()?.offer(f)
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastShown > 150) {  // small live view
+          lastShown = now
+          val w = f.width / 4
+          val h = f.height / 4
+          val px = IntArray(w * h)
+          for (y in 0 until h) {
+            for (x in 0 until w) {
+              val v = f.pixels[(y * 4) * f.stride + x * 4].toInt() and 0xFF
+              px[y * w + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+            }
+          }
+          val bmp = android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+          scope.launch(Dispatchers.Main) { liveFrame = bmp.asImageBitmap() }
+        }
+      },
+      onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
+    )
+  }
 
   fun startCalibrationPhotos() {
     trajectory.clear()
@@ -582,29 +691,7 @@ private fun OdometryScreen(
         val start = CameraCalibrator.resolve(context, camera)
         photoCamera = camera
         photoStart = start
-        var lastShown = 0L
-        val g = FrameGrabber(
-          context, camera,
-          onFrame = { f ->
-            latestFrame.set(f)
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastShown > 150) {  // small live view
-              lastShown = now
-              val w = f.width / 4
-              val h = f.height / 4
-              val px = IntArray(w * h)
-              for (y in 0 until h) {
-                for (x in 0 until w) {
-                  val v = f.pixels[(y * 4) * f.stride + x * 4].toInt() and 0xFF
-                  px[y * w + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
-                }
-              }
-              val bmp = android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888)
-              scope.launch(Dispatchers.Main) { liveFrame = bmp.asImageBitmap() }
-            }
-          },
-          onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
-        )
+        val g = makeGrabber(camera)
         grabber = g
         g.start()
         photoMode = true
@@ -645,10 +732,93 @@ private fun OdometryScreen(
     if (photos.size >= photoTarget) finishPhotos()
   }
 
+  // Recording of a sequence (just images) for testing and debugging.
+  var recordMode by remember { mutableStateOf(false) }
+  var recording by remember { mutableStateOf(false) }
+  var recCamera by remember { mutableStateOf<CameraInfo?>(null) }
+  var recStart by remember { mutableStateOf<CalibrationResult?>(null) }
+  var recDir by remember { mutableStateOf<File?>(null) }
+
+  fun beginRecording() {
+    val camera = recCamera ?: return
+    val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+    val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "sequences/$stamp")
+    val rec = SequenceRecorder(dir)
+    runCatching {
+      // calibration.txt in the simulator format, so the folder can be replayed as it is
+      recStart?.calibration?.let { c ->
+        File(dir, "calibration.txt").writeText("${c.fx} ${c.fy} ${c.cx} ${c.cy} ${c.k1} ${c.k2} ${c.p1} ${c.p2}\n")
+      }
+      File(dir, "info.txt").writeText("Sequence $stamp, ${camera.width}x${camera.height}. ${recStart?.description}\n")
+    }
+    recDir = dir
+    recorderRef.set(rec)
+    recording = true
+    val t0 = SystemClock.elapsedRealtime()
+    scope.launch {
+      while (recording) {
+        status = "Recording: ${rec.saved.get()} frames saved, ${rec.dropped.get()} dropped, " +
+          "${(SystemClock.elapsedRealtime() - t0) / 1000} s\n${dir.path}"
+        delay(500)
+      }
+    }
+  }
+
+  fun endRecording() {
+    recording = false
+    val rec = recorderRef.getAndSet(null) ?: return
+    val dir = recDir
+    scope.launch {
+      status = "Writing the last frames..."
+      withContext(Dispatchers.Default) { rec.close() }
+      status = "Saved ${rec.saved.get()} frames (${rec.dropped.get()} dropped) in\n${dir?.path}\n" +
+        "To replay it: copy the content of the folder (calibration.txt included) to dataset/ and " +
+        "press Run simulator."
+    }
+  }
+
+  fun closeRecordScreen() {
+    val g = grabber
+    grabber = null
+    recordMode = false
+    recording = false
+    val rec = recorderRef.getAndSet(null)
+    scope.launch {
+      withContext(Dispatchers.Default) {
+        rec?.close()
+        g?.stop()
+      }
+      finish("Recording screen closed.")
+    }
+  }
+
+  fun startRecordScreen() {
+    trajectory.clear()
+    preview = null
+    running = true
+    scope.launch {
+      try {
+        status = "Preparing camera..."
+        val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
+        recCamera = camera
+        recStart = CameraCalibrator.resolve(context, camera)
+        val g = makeGrabber(camera)
+        grabber = g
+        g.start()
+        recordMode = true
+        status = "Ready. Press Start recording, move the phone, press Stop recording."
+        stopAction = { closeRecordScreen() }
+      } catch (e: Exception) {
+        finish("Error: ${e.message}")
+      }
+    }
+  }
+
   var pendingMode by remember { mutableStateOf(StartMode.CAMERA) }
   fun startCameraTask(m: StartMode) = when (m) {
     StartMode.CALIBRATE_AUTO -> startCalibrationAuto()
     StartMode.CALIBRATE_PHOTOS -> startCalibrationPhotos()
+    StartMode.RECORD -> startRecordScreen()
     else -> startCamera()
   }
 
@@ -668,7 +838,8 @@ private fun OdometryScreen(
   LaunchedEffect(Unit) {
     when (initialMode) {
       StartMode.SIMULATOR -> startSimulator()
-      StartMode.CAMERA, StartMode.CALIBRATE_AUTO, StartMode.CALIBRATE_PHOTOS -> requestCamera(initialMode)
+      StartMode.CAMERA, StartMode.CALIBRATE_AUTO, StartMode.CALIBRATE_PHOTOS, StartMode.RECORD ->
+        requestCamera(initialMode)
       null -> Unit
     }
   }
@@ -706,8 +877,16 @@ private fun OdometryScreen(
         Button(enabled = photos.size >= 8, onClick = { finishPhotos() }) { Text("Finish") }
       }
     }
+    if (recordMode) {
+      Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { if (recording) endRecording() else beginRecording() }) {
+          Text(if (recording) "Stop recording" else "Start recording")
+        }
+        Button(enabled = !recording, onClick = { closeRecordScreen() }) { Text("Close") }
+      }
+    }
     Box(Modifier.fillMaxWidth().weight(1f)) {
-      if (photoMode) {
+      if (photoMode || recordMode) {
         liveFrame?.let {
           Image(bitmap = it, contentDescription = "Camera view", modifier = Modifier.fillMaxSize())
         }
@@ -759,6 +938,7 @@ private suspend fun runSequence(
   if (options["calibrate_sfm"] == "1") {
     runSfmTest(
       dir, images, calibration, settings, modelsDir, options["calibrate_images"]?.toIntOrNull() ?: 20, onStatus,
+      fixIntrinsics = options["calibrate_fixed"] == "1",
     )
     return
   }
@@ -769,10 +949,10 @@ private suspend fun runSequence(
   val testCalibration = options["calibrate"] == "1"
   val calibRounds = options["calibrate_rounds"]?.toIntOrNull() ?: 1
   val calibKeyframes = if (testCalibration) 2000 else options["calib_keyframes"]?.toIntOrNull() ?: 0
-  val motionCheck = options["motion_check"] != "0"
+  val motionCheck = settings.motionCheck
   // Kalman filter on the reported pose: kalman=1, noises kalman_accel, kalman_pos, kalman_ang_accel,
   // kalman_rot, kalman_gate (defaults 0.2 0.3 0.005 0.01 22.5).
-  val kalman = options["kalman"] == "1"
+  val kalman = settings.kalman
   val kalmanParams = doubleArrayOf(
     options["kalman_accel"]?.toDoubleOrNull() ?: 0.2,
     options["kalman_pos"]?.toDoubleOrNull() ?: 0.3,
@@ -913,19 +1093,24 @@ private suspend fun runSfmTest(
   modelsDir: File,
   n: Int,
   onStatus: suspend (String) -> Unit,
+  fixIntrinsics: Boolean = false,
 ) {
   val lines = mutableListOf<String>()
   val chosen = List(minOf(n, images.size)) { images[it * (images.size - 1) / maxOf(1, minOf(n, images.size) - 1)] }
   lines += "SfM calibration test: ${chosen.size} images (${chosen.first().name} .. ${chosen.last().name}), " +
     "${settings.features.label}, ${settings.numFeatures} features"
-  lines += "Start: f %.2f, k1 %.4f, k2 %.4f".format(calibration.fx, calibration.k1, calibration.k2)
+  lines += "Start: f %.2f, k1 %.4f, k2 %.4f".format(calibration.fx, calibration.k1, calibration.k2) +
+    if (fixIntrinsics) " (kept fixed: only the reprojection error is measured)" else ""
   var extractor: AlikedExtractor? = null
   try {
     if (settings.features == FeatureType.ALIKED) {
       val model = findAlikedModel(modelsDir) ?: error("ALIKED model not found")
       extractor = AlikedExtractor(model, settings.numFeatures)
     }
-    SfmCalibrator(calibration.width, calibration.height, calibration).use { sfm ->
+    SfmCalibrator(
+      calibration.width, calibration.height, calibration,
+      rounds = if (fixIntrinsics) 1 else 3, fixIntrinsics = fixIntrinsics,
+    ).use { sfm ->
       val t0 = SystemClock.elapsedRealtime()
       for (f in chosen) {
         val g = decodeGray(f) ?: error("Cannot read ${f.name}")
@@ -957,6 +1142,31 @@ private suspend fun runSfmTest(
   lines.forEach { Log.i("VOEval", it) }
   Log.i("VOEval", "DONE")
   onStatus(lines.joinToString("\n"))
+}
+
+/**
+ * Saves the images of a calibration in <external files dir>/calibration_images/<date time>/ as
+ * img_000.png ..., with calibration.txt (the starting intrinsics, simulator format) and info.txt.
+ * Copy the folder to dataset/ to check the calibration later (options.txt: calibrate_sfm=1).
+ */
+private fun saveCalibrationImages(
+  context: Context,
+  frames: List<GrayFrame>,
+  camera: CameraInfo,
+  start: CalibrationResult,
+  features: String,
+): File {
+  val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+  val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "calibration_images/$stamp")
+  dir.mkdirs()
+  frames.forEachIndexed { i, f -> GrayPng.write(f, File(dir, "img_%03d.png".format(i))) }
+  val c = start.calibration
+  File(dir, "calibration.txt").writeText("${c.fx} ${c.fy} ${c.cx} ${c.cy} ${c.k1} ${c.k2} ${c.p1} ${c.p2}\n")
+  File(dir, "info.txt").writeText(
+    "Calibration images $stamp: ${frames.size} images, ${camera.width}x${camera.height}, features $features. " +
+      "Starting intrinsics: ${start.description}\n",
+  )
+  return dir
 }
 
 private class GrayImage(val pixels: ByteArray, val width: Int, val height: Int)
