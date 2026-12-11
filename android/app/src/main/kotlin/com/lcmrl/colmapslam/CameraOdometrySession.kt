@@ -74,6 +74,7 @@ class CameraOdometrySession(
     calibration, numFeatures = settings.numFeatures, solver = settings.solver,
     windowSize = settings.windowSize, calibKeyframes = if (calibrationMode) 2000 else 0,
     motionCheck = settings.motionCheck, kalman = settings.kalman,
+    sift = settings.features == FeatureType.SIFT,
   )
   private val extractor: AlikedExtractor? =
     if (settings.features == FeatureType.ALIKED && alikedModel != null) {

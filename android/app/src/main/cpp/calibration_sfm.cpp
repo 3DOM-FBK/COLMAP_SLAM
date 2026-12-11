@@ -52,11 +52,15 @@ struct CalibrationSfm::Impl {
     }
 
     // ------------------------------------------------------------------ features --
-    void addOrb(const cv::Mat& gray, int n) {
-        const cv::Ptr<cv::ORB> orb = cv::ORB::create(n, 1.2f, 8, 31, 0, 2, cv::ORB::HARRIS_SCORE, 31, 7);
+    void addOrb(const cv::Mat& gray, int n, bool use_sift) {
         std::vector<cv::KeyPoint> kp;
         Img im;
-        orb->detectAndCompute(gray, cv::noArray(), kp, im.desc);
+        if (use_sift) {
+            cv::SIFT::create(n)->detectAndCompute(gray, cv::noArray(), kp, im.desc);
+        } else {
+            cv::ORB::create(n, 1.2f, 8, 31, 0, 2, cv::ORB::HARRIS_SCORE, 31, 7)
+                ->detectAndCompute(gray, cv::noArray(), kp, im.desc);
+        }
         im.pts.reserve(kp.size());
         for (const auto& k : kp) im.pts.push_back(k.pt);
         images.push_back(std::move(im));
@@ -494,7 +498,9 @@ struct CalibrationSfm::Impl {
 
 CalibrationSfm::CalibrationSfm(const SfmCalibrationOptions& options) : impl_(std::make_unique<Impl>(options)) {}
 CalibrationSfm::~CalibrationSfm() = default;
-void CalibrationSfm::addImageOrb(const cv::Mat& gray, int n) { impl_->addOrb(gray, n); }
+void CalibrationSfm::addImageOrb(const cv::Mat& gray, int n, bool sift) {
+    impl_->addOrb(gray, n, sift);
+}
 void CalibrationSfm::addImageFeatures(const std::vector<cv::Point2f>& pts, const cv::Mat& desc) {
     impl_->addFeatures(pts, desc);
 }

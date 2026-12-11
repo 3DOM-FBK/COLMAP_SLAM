@@ -39,9 +39,10 @@ class SfmCalibrator(
 ) : AutoCloseable {
   private var handle: Long = nativeCreate(width, height, start.fx, start.k1, start.k2, rounds, fixIntrinsics)
 
-  /** ORB features computed natively. */
-  fun addImageOrb(gray: ByteArray, width: Int, height: Int, rowStride: Int, numFeatures: Int) =
-    nativeAddOrb(handle, gray, width, height, rowStride, numFeatures)
+  /** ORB (or SIFT) features computed natively. */
+  fun addImageOrb(
+    gray: ByteArray, width: Int, height: Int, rowStride: Int, numFeatures: Int, sift: Boolean = false,
+  ) = nativeAddOrb(handle, gray, width, height, rowStride, numFeatures, sift)
 
   /** Features computed outside (ALIKED), see [AlikedExtractor]. */
   fun addImageFeatures(f: ExtractedFeatures) = nativeAddFeatures(handle, f.points, f.descriptors, f.count, f.dim)
@@ -74,7 +75,7 @@ class SfmCalibrator(
 
   private external fun nativeDestroy(handle: Long)
   private external fun nativeAddOrb(
-    handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int, numFeatures: Int,
+    handle: Long, data: ByteArray, width: Int, height: Int, rowStride: Int, numFeatures: Int, sift: Boolean,
   )
 
   private external fun nativeAddFeatures(handle: Long, points: FloatArray, desc: FloatArray, n: Int, dim: Int)

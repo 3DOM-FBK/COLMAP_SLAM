@@ -51,7 +51,8 @@ public:
     ~CalibrationSfm();
 
     // ORB features of an 8-bit grayscale image.
-    void addImageOrb(const cv::Mat& gray, int num_features);
+    // sift = true: OpenCV SIFT instead (float descriptors).
+    void addImageOrb(const cv::Mat& gray, int num_features, bool sift = false);
     // Features computed outside: pixel coordinates and float descriptors (CV_32F, N x D).
     void addImageFeatures(const std::vector<cv::Point2f>& points, const cv::Mat& descriptors);
 

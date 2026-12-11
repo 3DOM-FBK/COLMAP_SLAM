@@ -72,7 +72,9 @@ struct OdometryOptions {
     int orb_levels = 8;
     int fast_threshold = 7;  // low: synthetic / low-texture scenes give few corners
     float match_ratio = 0.9f;
-    float match_ratio_float = 0.9f;  // ratio test on float (ALIKED) descriptors, L2
+    bool use_sift = false;  // OpenCV SIFT instead of ORB (float descriptors, L2)
+  float match_ratio_sift = 0.8f;  // ratio test on SIFT descriptors
+  float match_ratio_float = 0.9f;  // ratio test on float (ALIKED) descriptors, L2
     // initialization
     int init_min_matches = 30;
     int init_min_points = 20;

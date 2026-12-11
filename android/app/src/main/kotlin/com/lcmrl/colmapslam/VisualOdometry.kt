@@ -150,13 +150,15 @@ class VisualOdometry(
   kalmanParams: DoubleArray = doubleArrayOf(0.2, 0.3, 0.005, 0.01, 22.5),
   /** Visual-inertial window adjustment ([Solver.WINDOW_BA] only): feed [addImu] and timestamps. */
   imu: ImuConfig? = null,
+  /** OpenCV SIFT instead of ORB (computed natively). */
+  sift: Boolean = false,
 ) : AutoCloseable {
 
   private var handle: Long = nativeCreate(
     calibration.fx, calibration.fy, calibration.cx, calibration.cy,
     calibration.k1, calibration.k2, calibration.p1, calibration.p2,
     calibration.width, calibration.height, numFeatures, scale, calibKeyframes,
-    motionCheck, solver.id, windowSize, kalman, kalmanParams, imu?.toArray(),
+    motionCheck, solver.id, windowSize, kalman, kalmanParams, imu?.toArray(), sift,
   )
 
   /**
@@ -251,7 +253,7 @@ class VisualOdometry(
     k1: Double, k2: Double, p1: Double, p2: Double,
     width: Int, height: Int, numFeatures: Int, scale: Double, calibKeyframes: Int,
     motionCheck: Boolean, solver: Int, windowSize: Int,
-    kalman: Boolean, kalmanParams: DoubleArray, imuParams: DoubleArray?,
+    kalman: Boolean, kalmanParams: DoubleArray, imuParams: DoubleArray?, sift: Boolean,
   ): Long
 
   private external fun nativeDestroy(handle: Long)

@@ -95,6 +95,7 @@ struct MonoOdometry::Impl {
                       calib.dist[3]);
         orb = cv::ORB::create(opt.num_features, opt.orb_scale_factor, opt.orb_levels, 31, 0, 2,
                               cv::ORB::HARRIS_SCORE, 31, opt.fast_threshold);
+        if (opt.use_sift) sift = cv::SIFT::create(opt.num_features);
         matcher = cv::BFMatcher::create(cv::NORM_HAMMING, false);
         matcher_l2 = cv::BFMatcher::create(cv::NORM_L2, false);
         ba_recording = opt.self_calibrate;
@@ -115,7 +116,11 @@ struct MonoOdometry::Impl {
         } else {
             cv::Mat img = gray;
             if (opt.scale != 1.0) cv::resize(gray, img, cv::Size(), opt.scale, opt.scale, cv::INTER_AREA);
-            orb->detectAndCompute(img, cv::noArray(), f.kp, f.desc);
+            if (sift) {
+                sift->detectAndCompute(img, cv::noArray(), f.kp, f.desc);
+            } else {
+                orb->detectAndCompute(img, cv::noArray(), f.kp, f.desc);
+            }
         }
         const std::size_t n = f.kp.size();
         f.has3d.assign(n, 0);
@@ -138,7 +143,8 @@ struct MonoOdometry::Impl {
         std::vector<std::vector<cv::DMatch>> ab, ba;
         const bool is_float = a.desc.type() == CV_32F;  // ALIKED: L2, ORB: Hamming
         const cv::Ptr<cv::BFMatcher>& bf = is_float ? matcher_l2 : matcher;
-        const float ratio = is_float ? opt.match_ratio_float : opt.match_ratio;
+        const float ratio = is_float ? (sift ? opt.match_ratio_sift : opt.match_ratio_float)
+                                     : opt.match_ratio;
         bf->knnMatch(a.desc, b.desc, ab, 2);
         bf->knnMatch(b.desc, a.desc, ba, 1);
         out.reserve(ab.size());
@@ -917,6 +923,7 @@ struct MonoOdometry::Impl {
     double focal = 1.0;
     cv::Mat K, distCoeffs;
     cv::Ptr<cv::ORB> orb;
+    cv::Ptr<cv::SIFT> sift;
     cv::Ptr<cv::BFMatcher> matcher, matcher_l2;
 
     bool initialized = false;

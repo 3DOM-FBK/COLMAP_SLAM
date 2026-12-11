@@ -10,6 +10,9 @@ enum class FeatureType(val label: String) {
 
   /** Binary ORB features (OpenCV). */
   ORB("ORB"),
+
+  /** OpenCV SIFT (float descriptors, computed natively). */
+  SIFT("SIFT"),
   ;
 
   companion object {

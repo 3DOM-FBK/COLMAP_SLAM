@@ -87,7 +87,7 @@ JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
     JNIEnv* env, jobject, jdouble fx, jdouble fy, jdouble cx, jdouble cy, jdouble k1, jdouble k2,
     jdouble p1, jdouble p2, jint width, jint height, jint numFeatures, jdouble scale,
     jint calibKeyframes, jboolean motionCheck, jint solver, jint windowSize,
-    jboolean kalman, jdoubleArray kalmanParams, jdoubleArray imuParams) {
+    jboolean kalman, jdoubleArray kalmanParams, jdoubleArray imuParams, jboolean sift) {
     try {
         cslam::Calibration c;
         c.fx = fx;
@@ -105,6 +105,7 @@ JNIEXPORT jlong JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeCreate(
         o.solver = solver == 1 ? cslam::Solver::WindowBa : cslam::Solver::MinSolver;
         o.window_size = windowSize;
         o.kalman = kalman == JNI_TRUE;
+        o.use_sift = sift == JNI_TRUE;
         // imuParams (optional): T_bc row-major (16), gyro noise, gyro walk, accel noise, accel walk.
         if (imuParams && env->GetArrayLength(imuParams) >= 20) {
             double m[20];
@@ -301,11 +302,11 @@ JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeDestroy(JNI
 
 JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_SfmCalibrator_nativeAddOrb(
     JNIEnv* env, jobject, jlong handle, jbyteArray data, jint width, jint height, jint rowStride,
-    jint numFeatures) {
+    jint numFeatures, jboolean sift) {
     jbyte* pixels = env->GetByteArrayElements(data, nullptr);
     if (!pixels) return;
     const cv::Mat gray(height, width, CV_8UC1, pixels, static_cast<size_t>(rowStride));
-    reinterpret_cast<SfmHandle*>(handle)->sfm.addImageOrb(gray, numFeatures);
+    reinterpret_cast<SfmHandle*>(handle)->sfm.addImageOrb(gray, numFeatures, sift == JNI_TRUE);
     env->ReleaseByteArrayElements(data, pixels, JNI_ABORT);
 }
 

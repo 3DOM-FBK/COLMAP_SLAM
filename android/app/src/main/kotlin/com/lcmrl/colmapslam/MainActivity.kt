@@ -521,7 +521,7 @@ private fun OdometryScreen(
             if (ex != null) {
               sfm.addImageFeatures(ex.extract(f.pixels, f.width, f.height, f.stride, 1.0))
             } else {
-              sfm.addImageOrb(f.pixels, f.width, f.height, f.stride, settings.numFeatures)
+              sfm.addImageOrb(f.pixels, f.width, f.height, f.stride, settings.numFeatures, settings.features == FeatureType.SIFT)
             }
           }
         }
@@ -1010,6 +1010,7 @@ private suspend fun runSequence(
     VisualOdometry(
       calibration, numFeatures, scale, calibKeyframes, motionCheck,
       solver = solver, windowSize = windowSize, kalman = kalman, kalmanParams = kalmanParams,
+      sift = settings.features == FeatureType.SIFT,
       imu = imu,
     ).use { vo ->
       var nextImu = 0
@@ -1118,7 +1119,7 @@ private suspend fun runSfmTest(
         if (ex != null) {
           sfm.addImageFeatures(ex.extract(g.pixels, g.width, g.height, g.width, 1.0))
         } else {
-          sfm.addImageOrb(g.pixels, g.width, g.height, g.width, settings.numFeatures)
+          sfm.addImageOrb(g.pixels, g.width, g.height, g.width, settings.numFeatures, settings.features == FeatureType.SIFT)
         }
       }
       lines += "Features: ${SystemClock.elapsedRealtime() - t0} ms"
