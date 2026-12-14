@@ -24,11 +24,7 @@ cv::Mat renderPreview(const cv::Mat& gray, const FrameResult& r, int width) {
         }
     }
 
-    // Light: green = keyframe, red = not a keyframe.
-    const cv::Scalar color = r.is_keyframe ? cv::Scalar(0, 200, 0, 255) : cv::Scalar(0, 0, 230, 255);
-    const cv::Point center(18, 18);
-    cv::circle(canvas, center, 11, cv::Scalar(255, 255, 255, 255), -1, cv::LINE_AA);
-    cv::circle(canvas, center, 9, color, -1, cv::LINE_AA);
+    // The keyframe and IMU lights are drawn by the UI (MainActivity), next to the rotated image.
     return canvas;
 }
 

@@ -3,7 +3,9 @@ package com.lcmrl.colmapslam
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -13,7 +15,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -421,6 +428,12 @@ private fun OdometryScreen(
   var info by remember { mutableStateOf("") }
   // Camera stream with the keypoint displacement vectors and the keyframe light.
   var preview by remember { mutableStateOf<ImageBitmap?>(null) }
+  // Lights next to the image: keyframe (green) / not (red), IMU ready (green) / not (red).
+  var keyframeLight by remember { mutableStateOf(false) }
+  var imuLight by remember { mutableStateOf(false) }
+  // Clockwise rotation of the camera frames for display: the sensor image is landscape, the phone
+  // is held in portrait (SENSOR_ORIENTATION). 0 for the simulator image sequences.
+  var previewRotation by remember { mutableStateOf(0) }
 
   // Main thread. After the focal-length self-calibration the odometry restarts from the
   // identity, so the trajectory drawn so far is dropped.
@@ -434,7 +447,9 @@ private fun OdometryScreen(
     }
     if (r.initialized && r.isKeyframe) trajectory.add(r.toTrackPoint())
     info = frameInfo(prefix, r)
-    r.preview?.let { preview = it.asImageBitmap() }
+    keyframeLight = r.isKeyframe
+    imuLight = r.imuReady
+    r.preview?.let { preview = rotateBitmap(it, previewRotation).asImageBitmap() }
   }
 
   fun finish(message: String) {
@@ -446,6 +461,7 @@ private fun OdometryScreen(
   fun startSimulator() {
     trajectory.clear()
     preview = null
+    previewRotation = 0
     running = true
     val job = scope.launch(Dispatchers.Default) {
       try {
@@ -483,6 +499,7 @@ private fun OdometryScreen(
         }
         status = "Preparing camera calibration..."
         val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
+        previewRotation = camera.sensorOrientation
         val calibration = CameraCalibrator.resolve(context, camera)
         status = calibration.description
         // Visual-inertial: the camera-IMU pose from a file / the device default, or estimated at the start.
@@ -634,6 +651,7 @@ private fun OdometryScreen(
       try {
         status = "Preparing camera..."
         val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
+        previewRotation = camera.sensorOrientation
         val start = CameraCalibrator.resolve(context, camera)  // starting point of the adjustment
         var cancelled = false
         val keyframeImages = mutableListOf<GrayFrame>()
@@ -938,19 +956,51 @@ private fun OdometryScreen(
           style = MaterialTheme.typography.labelSmall,
           modifier = Modifier.align(Alignment.BottomStart),
         )
+        // Only empties the drawn path: the odometry keeps running and the next keyframes are drawn.
+        Button(
+          contentPadding = compactPadding,
+          onClick = { trajectory.clear() },
+          modifier = Modifier.align(Alignment.BottomEnd),
+        ) { Text("Clear trajectory") }
       }
       preview?.let {
-        Image(
-          bitmap = it,
-          contentDescription = "Camera stream: keypoint displacement vectors (green), keyframe light",
-          modifier = Modifier
-            .align(Alignment.TopEnd)
-            .width(180.dp)
-            .border(1.dp, Color.Gray),
-        )
+        val portrait = it.height > it.width
+        Box(Modifier.align(Alignment.TopEnd)) {
+          Image(
+            bitmap = it,
+            contentDescription = "Camera stream: keypoint displacement vectors (green)",
+            modifier = Modifier
+              .width(if (portrait) 130.dp else 180.dp)
+              .aspectRatio(it.width.toFloat() / it.height)
+              .border(1.dp, Color.Gray),
+          )
+          Column(
+            Modifier.align(Alignment.TopStart).padding(4.dp).background(Color(0x99000000)).padding(4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            StatusLight("keyframe", keyframeLight)
+            if (settings.useImu && settings.solver == Solver.WINDOW_BA) StatusLight("IMU", imuLight)
+          }
+        }
       }
     }
   }
+}
+
+/** A light with its name: green text and light when [on], red otherwise. */
+@Composable
+private fun StatusLight(label: String, on: Boolean) {
+  val color = if (on) Color(0xFF00E000) else Color(0xFFFF3030)
+  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Box(Modifier.size(14.dp).clip(CircleShape).background(color))
+    Text(label, color = color, style = MaterialTheme.typography.labelMedium)
+  }
+}
+
+private fun rotateBitmap(src: Bitmap, degrees: Int): Bitmap {
+  if (degrees % 360 == 0) return src
+  val m = Matrix().apply { postRotate(degrees.toFloat()) }
+  return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
 }
 
 private suspend fun runSequence(
