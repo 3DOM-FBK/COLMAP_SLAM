@@ -859,7 +859,12 @@ struct MonoOdometry::Impl {
     // R_cb dR_b = dR_c R_cb for every pair -> (R(q_b) - L(q_c)) q_cb = 0, robust re-weighting.
     void estimateExtrinsicRotation(FrameResult& r) {
         const int n = static_cast<int>(rot_pairs.size());
-        if (n < opt.ext_min_pairs) return;
+        char note[160];
+        if (n < opt.ext_min_pairs) {
+            std::snprintf(note, sizeof note, " [IMU-camera rotation: %d/%d keyframe pairs]", n, opt.ext_min_pairs);
+            r.status += note;
+            return;
+        }
         Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
         Eigen::Vector4d sv = Eigen::Vector4d::Zero();
         for (int iter = 0; iter < 4; ++iter) {
@@ -880,7 +885,12 @@ struct MonoOdometry::Impl {
             q = Eigen::Quaterniond(v(0), v(1), v(2), v(3)).normalized();
             sv = svd.singularValues();
         }
-        if (sv(2) < opt.ext_min_sv) return;  // not enough rotation excitation yet
+        if (sv(2) < opt.ext_min_sv) {  // not enough rotation excitation yet
+            std::snprintf(note, sizeof note, " [IMU-camera rotation: %d pairs, excitation %.2f < %.2f, rotate the phone more]",
+                          n, sv(2), opt.ext_min_sv);
+            r.status += note;
+            return;
+        }
         std::vector<double> errs;
         const Eigen::Matrix3d Rcb = q.toRotationMatrix();
         for (const auto& p : rot_pairs) {
@@ -890,7 +900,12 @@ struct MonoOdometry::Impl {
         }
         std::nth_element(errs.begin(), errs.begin() + errs.size() / 2, errs.end());
         const double median_deg = errs[errs.size() / 2] * kRad2Deg;
-        if (median_deg > 5.0) return;  // inconsistent: wait for more data
+        if (median_deg > 5.0) {  // inconsistent: wait for more data
+            std::snprintf(note, sizeof note, " [IMU-camera rotation: %d pairs, residual %.1f deg > 5, inconsistent]",
+                          n, median_deg);
+            r.status += note;
+            return;
+        }
         imu_ext.R_cb = Rcb;
         imu_ext.t_cb = Eigen::Vector3d::Zero();
         ext_ready = true;
@@ -1208,6 +1223,18 @@ FrameResult MonoOdometry::process(const cv::Mat& gray, double timestamp,
 }
 
 void MonoOdometry::addImu(const ImuSample& sample) { impl_->addImu(sample); }
+
+bool MonoOdometry::imuExtrinsics(cv::Matx44d& T_bc) const {
+    if (!impl_->opt.use_imu || !impl_->ext_ready) return false;
+    const Eigen::Matrix3d R_bc = impl_->imu_ext.R_cb.transpose();
+    const Eigen::Vector3d t_bc = -R_bc * impl_->imu_ext.t_cb;
+    T_bc = cv::Matx44d::eye();
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) T_bc(i, j) = R_bc(i, j);
+        T_bc(i, 3) = t_bc(i);
+    }
+    return true;
+}
 
 void MonoOdometry::reset() { impl_->reset(); }
 

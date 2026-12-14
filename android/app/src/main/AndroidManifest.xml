@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Downloads the camera sensor width database, see CameraCalibrator -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Gyroscope / accelerometer above 200 Hz for the visual-inertial camera mode, see ImuSource -->
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
 
     <uses-feature
         android:name="android.hardware.camera"

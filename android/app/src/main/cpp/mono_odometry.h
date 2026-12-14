@@ -190,6 +190,9 @@ public:
                         const ExternalFeatures* features = nullptr);
     // IMU sample (gyro rad/s, accelerometer m/s^2 incl. gravity), in increasing time order.
     void addImu(const ImuSample& sample);
+    // Camera pose in the IMU (body) frame, T_bc: the given one, or the one estimated at the start
+    // (rotation only, lever arm 0). False while it is still being estimated / without IMU.
+    bool imuExtrinsics(cv::Matx44d& T_bc) const;
     void reset();
 
     // Camera calibration from the keyframes recorded since the last (re)initialization: bundle

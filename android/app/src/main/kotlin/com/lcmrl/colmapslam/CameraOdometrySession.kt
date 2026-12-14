@@ -47,6 +47,9 @@ object CameraSource {
       focalLengthMm = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
         ?.firstOrNull()?.toDouble(),
       sensorWidthMm = sensor?.width?.toDouble(),
+      sensorOrientation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
+      timestampRealtime = ch.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+        CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME,
     )
   }
 }
@@ -63,18 +66,47 @@ class CameraOdometrySession(
   private val onResult: (frame: Int, result: FrameResult) -> Unit,
   private val onError: (String) -> Unit,
   settings: RunSettings = RunSettings(),
-  /** ONNX model for [FeatureType.ALIKED]. The camera mode has no IMU input (yet). */
+  /** ONNX model for [FeatureType.ALIKED]. */
   alikedModel: File? = null,
   /** Records the keyframes for [calibrate] (the intrinsics are never changed during a run). */
   calibrationMode: Boolean = false,
   /** Called on the processing thread with the pixels of each frame the keyframe gate selected. */
   private val onKeyframe: ((GrayFrame) -> Unit)? = null,
+  /**
+   * Visual-inertial: the IMU configuration ([ImuConfig.tBodyCamera] null: the camera-IMU rotation is
+   * estimated at the start). Needs the windowed BA and camera timestamps on the sensor clock
+   * ([CameraInfo.timestampRealtime]); otherwise the run is visual only and [onInfo] says why.
+   */
+  imu: ImuConfig? = null,
+  /** Messages about the IMU (not an error). Called on any thread. */
+  private val onInfo: (String) -> Unit = {},
+  /** Called once with T_bc when a camera-IMU pose estimated at the start is available. */
+  private val onImuExtrinsics: ((DoubleArray) -> Unit)? = null,
 ) {
+  private val imuSource: ImuSource? = when {
+    imu == null -> null
+    settings.solver != Solver.WINDOW_BA -> {
+      onInfo("IMU off: it needs the windowed BA")
+      null
+    }
+    !camera.timestampRealtime -> {
+      onInfo("IMU off: the camera timestamps are not on the sensor clock (cannot be synchronised)")
+      null
+    }
+    else -> ImuSource(context).takeIf { it.available } ?: run {
+      onInfo("IMU off: no gyroscope / accelerometer")
+      null
+    }
+  }
+  private val estimateExtrinsics = imuSource != null && imu?.tBodyCamera == null
+  private var extrinsicsReported = false
+
   private val vo = VisualOdometry(
     calibration, numFeatures = settings.numFeatures, solver = settings.solver,
     windowSize = settings.windowSize, calibKeyframes = if (calibrationMode) 2000 else 0,
     motionCheck = settings.motionCheck, kalman = settings.kalman,
     sift = settings.features == FeatureType.SIFT,
+    imu = if (imuSource != null) imu else null,
   )
   private val extractor: AlikedExtractor? =
     if (settings.features == FeatureType.ALIKED && alikedModel != null) {
@@ -96,9 +128,23 @@ class CameraOdometrySession(
   private var reader: ImageReader? = null
   private var frameCount = 0
 
+  // Gives the odometry the IMU samples up to the frame time. The sensor events can arrive a few
+  // milliseconds after the frame, so wait a little for the last ones.
+  private fun feedImu(source: ImuSource, frameTime: Double) {
+    var waited = 0
+    while (source.lastTime < frameTime && waited < 80 && !closed) {
+      Thread.sleep(5)
+      waited += 5
+    }
+    source.drain { s -> vo.addImu(s.t, s.gx, s.gy, s.gz, s.ax, s.ay, s.az) }
+  }
+
   /** The CAMERA permission must be granted. */
   @SuppressLint("MissingPermission")
   fun start() {
+    imuSource?.let {
+      if (!it.start()) onInfo("IMU sensors could not be started")
+    }
     val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     manager.openCamera(camera.id, object : CameraDevice.StateCallback() {
       override fun onOpened(d: CameraDevice) {
@@ -137,13 +183,22 @@ class CameraOdometrySession(
         plane.buffer.get(pixels, 0, minOf(plane.buffer.remaining(), pixels.size))
         val w = image.width
         val h = image.height
+        // Image time on the sensor clock (seconds), -1: no IMU for this frame.
+        val ts = if (imuSource != null) image.timestamp * 1e-9 else -1.0
         worker.execute {
           try {
             if (!closed) {
+              if (imuSource != null) feedImu(imuSource, ts)
               val r = if (extractor != null) {
-                vo.processGrayFeatures(pixels, w, h, stride, -1.0, extractor.extract(pixels, w, h, stride, 1.0))
+                vo.processGrayFeatures(pixels, w, h, stride, ts, extractor.extract(pixels, w, h, stride, 1.0))
               } else {
-                vo.processGray(pixels, w, h, stride)
+                vo.processGray(pixels, w, h, stride, ts)
+              }
+              if (estimateExtrinsics && !extrinsicsReported) {
+                vo.imuExtrinsics()?.let {
+                  extrinsicsReported = true
+                  onImuExtrinsics?.invoke(it)
+                }
               }
               if (r.isKeyframe) onKeyframe?.invoke(GrayFrame(pixels, w, h, stride))
               onResult(++frameCount, r)
@@ -191,6 +246,7 @@ class CameraOdometrySession(
     runCatching { session?.close() }
     runCatching { device?.close() }
     runCatching { reader?.close() }
+    imuSource?.stop()
     cameraThread.quitSafely()
     worker.shutdown()
     worker.awaitTermination(3, TimeUnit.SECONDS)

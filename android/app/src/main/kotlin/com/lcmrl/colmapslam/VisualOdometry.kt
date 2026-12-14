@@ -198,6 +198,12 @@ class VisualOdometry(
   fun addImu(t: Double, gx: Double, gy: Double, gz: Double, ax: Double, ay: Double, az: Double) =
     nativeAddImu(handle, t, gx, gy, gz, ax, ay, az)
 
+  /**
+   * Camera pose in the IMU frame (row-major 4x4 T_bc): the given one, or the one estimated at the
+   * start (rotation only). Null while it is being estimated or without IMU.
+   */
+  fun imuExtrinsics(): DoubleArray? = nativeImuExtrinsics(handle)
+
   fun reset() = nativeReset(handle)
 
   /**
@@ -276,6 +282,7 @@ class VisualOdometry(
   private external fun nativeAddImu(
     handle: Long, t: Double, gx: Double, gy: Double, gz: Double, ax: Double, ay: Double, az: Double,
   )
+  private external fun nativeImuExtrinsics(handle: Long): DoubleArray?
   private external fun nativeLastStatus(handle: Long): String
   private external fun nativePreview(handle: Long): IntArray?
 

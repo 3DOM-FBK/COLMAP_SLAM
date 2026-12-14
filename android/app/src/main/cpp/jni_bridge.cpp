@@ -185,6 +185,16 @@ JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativePr
     }
 }
 
+// Camera pose in the IMU frame (row-major 4x4), null while unknown / without IMU.
+JNIEXPORT jdoubleArray JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeImuExtrinsics(
+    JNIEnv* env, jobject, jlong handle) {
+    cv::Matx44d T;
+    if (!toHandle(handle)->vo.imuExtrinsics(T)) return nullptr;
+    jdoubleArray out = env->NewDoubleArray(16);
+    if (out) env->SetDoubleArrayRegion(out, 0, 16, T.val);
+    return out;
+}
+
 // One IMU sample: time (s), gyro (rad/s), accelerometer (m/s^2).
 JNIEXPORT void JNICALL Java_com_lcmrl_colmapslam_VisualOdometry_nativeAddImu(
     JNIEnv*, jobject, jlong handle, jdouble t, jdouble gx, jdouble gy, jdouble gz, jdouble ax,

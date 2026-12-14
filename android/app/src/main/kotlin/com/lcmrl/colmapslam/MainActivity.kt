@@ -137,7 +137,8 @@ class MainActivity : ComponentActivity() {
     }
     setContent {
       MaterialTheme {
-        AppRoot(datasetDir, modelsDir, autorun, intent.getStringExtra("solver"))
+        // adb: --ez autorun true --ez camera true starts the live camera mode (settings from options.txt).
+        AppRoot(datasetDir, modelsDir, autorun, intent.getStringExtra("solver"), intent.getBooleanExtra("camera", false))
       }
     }
   }
@@ -185,14 +186,16 @@ private fun settingsFromOptions(dir: File, solverLabel: String?): RunSettings {
 
 /** Start window first (the choices are remembered), then the run screen. adb autorun skips it. */
 @Composable
-private fun AppRoot(datasetDir: File, modelsDir: File, autorun: Boolean, solverExtra: String?) {
+private fun AppRoot(datasetDir: File, modelsDir: File, autorun: Boolean, solverExtra: String?, cameraAutorun: Boolean = false) {
   val context = LocalContext.current
   val store = remember { SettingsStore(context) }
   var settings by remember {
     mutableStateOf(if (autorun) settingsFromOptions(datasetDir, solverExtra) else store.load())
   }
   var screen by remember { mutableStateOf(if (autorun) Screen.RUN else Screen.SETUP) }
-  var mode by remember { mutableStateOf(if (autorun) StartMode.SIMULATOR else null) }
+  var mode by remember {
+    mutableStateOf(if (autorun) (if (cameraAutorun) StartMode.CAMERA else StartMode.SIMULATOR) else null)
+  }
   when (screen) {
     Screen.SETUP -> SetupScreen(
       settings, modelsDir,
@@ -303,8 +306,8 @@ private fun SetupScreen(
         Text("Use IMU data", style = MaterialTheme.typography.titleMedium)
         Text(
           if (ba) {
-            "Windowed BA only. Simulator: dataset/imu.txt + extrinsics.txt. " +
-              "The camera mode has no IMU input yet."
+            "Windowed BA only. Simulator: dataset/imu.txt. Camera mode: the phone's gyroscope and " +
+              "accelerometer (needs camera timestamps on the sensor clock)."
           } else {
             "Needs the windowed BA."
           },
@@ -322,8 +325,10 @@ private fun SetupScreen(
       Column {
         Text("IMU-camera pose known", style = MaterialTheme.typography.titleMedium)
         Text(
-          "Off: the rotation between IMU and camera is estimated while running (lever arm taken as zero). " +
-            "On: dataset/extrinsics.txt is used.",
+          "Off: the rotation between IMU and camera is estimated at the start of the run (lever arm taken as zero; " +
+            "the result is saved for later runs). On: simulator dataset/extrinsics.txt; camera mode " +
+            "camera_imu_extrinsics.txt (calibrated), else the estimate of an earlier run, else an approximate " +
+            "pose from the camera sensor orientation.",
           style = MaterialTheme.typography.bodySmall,
         )
       }
@@ -480,6 +485,17 @@ private fun OdometryScreen(
         val camera = withContext(Dispatchers.Default) { CameraSource.selectBackCamera(context) }
         val calibration = CameraCalibrator.resolve(context, camera)
         status = calibration.description
+        // Visual-inertial: the camera-IMU pose from a file / the device default, or estimated at the start.
+        var imuConfig: ImuConfig? = null
+        if (settings.useImu && settings.solver == Solver.WINDOW_BA) {
+          val pose = if (settings.imuExtrinsicsKnown) CameraImuExtrinsics.resolve(context, camera) else null
+          imuConfig = ImuConfig(
+            tBodyCamera = pose?.first,
+            // Phone MEMS IMUs are noisier than the EuRoC one (the simulator defaults are tuned on it).
+            gyroNoise = 2.0e-3, gyroWalk = 2.0e-4, accNoise = 2.0e-2, accWalk = 3.0e-3,
+          )
+          status += "\nIMU on, camera-IMU pose: " + (pose?.second ?: ImuPoseSource.ESTIMATE_AT_START).text
+        }
         val session = CameraOdometrySession(
           context, camera, calibration.calibration,
           onResult = { i, r ->
@@ -490,6 +506,14 @@ private fun OdometryScreen(
           onError = { message -> scope.launch(Dispatchers.Main) { status = message } },
           settings = settings,
           alikedModel = modelFile,
+          imu = imuConfig,
+          onInfo = { message -> scope.launch(Dispatchers.Main) { status += "\n$message" } },
+          onImuExtrinsics = { t ->
+            CameraImuExtrinsics.saveEstimated(context, t, "estimated during a run of the camera mode")
+            scope.launch(Dispatchers.Main) {
+              status += "\nCamera-IMU rotation estimated, saved as ${CameraImuExtrinsics.ESTIMATED_FILE}"
+            }
+          },
         )
         session.start()
         stopAction = {

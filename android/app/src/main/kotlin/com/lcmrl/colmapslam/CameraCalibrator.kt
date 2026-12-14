@@ -22,6 +22,10 @@ data class CameraInfo(
   val focalLengthMm: Double?,
   /** Physical sensor size reported by the device, used when the online database has no entry. */
   val sensorWidthMm: Double?,
+  /** SENSOR_ORIENTATION: clockwise rotation (degrees) that makes the sensor image upright. */
+  val sensorOrientation: Int = 90,
+  /** Frame timestamps are on the elapsedRealtime clock (same as the sensor events), needed for the IMU. */
+  val timestampRealtime: Boolean = false,
 )
 
 /** [fromUser]: the calibration comes from the user's calibration file, else it is the default guess. */
