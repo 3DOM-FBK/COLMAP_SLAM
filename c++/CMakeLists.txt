@@ -27,6 +27,7 @@ find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntim
 find_library(ONNXRUNTIME_LIBRARY onnxruntime REQUIRED)
 
 find_package(GTSAM REQUIRED)  # Ubuntu package libgtsam-dev (Dockerfile)
+find_package(E57Format REQUIRED)  # libE57Format, built by the Dockerfile (relocalization)
 
 # ---------------------------------------------------------------- libraries --
 # Shared types (keyframes, loop candidates), channels, file I/O and the
@@ -62,6 +63,20 @@ target_link_libraries(cslam_vloop_module PUBLIC cslam_core
 add_library(cslam_pgo_module src/pgo/pose_graph.cpp)
 target_link_libraries(cslam_pgo_module PUBLIC cslam_core PRIVATE gtsam)
 
+# Module 5: relocalization of an image in a LiDAR map (independent of the
+# others): point cloud (LAS / E57) and trajectory readers, NetVLAD retrieval
+# (the class of the vloop module), SuperPoint (colmap-odometry's
+# deep_features.h, header-only) and resection with PoseLib, minimal viewer.
+add_library(cslam_reloc_module src/reloc/point_cloud.cpp src/reloc/trajectory.cpp
+            src/reloc/relocalizer.cpp src/reloc/reloc_viewer.cpp)
+target_include_directories(cslam_reloc_module PRIVATE ${ONNXRUNTIME_INCLUDE_DIR} "${COLMAP_ODOMETRY_DIR}/src")
+target_compile_definitions(cslam_reloc_module PRIVATE ${COLMAP_ODOMETRY_ONNX_DEFINITIONS})
+target_link_libraries(cslam_reloc_module PUBLIC cslam_core
+                      PRIVATE cslam_vloop_module PoseLib::PoseLib E57Format
+                              ${ONNXRUNTIME_LIBRARY} ${CMAKE_DL_LIBS})
+set_property(SOURCE src/reloc/relocalizer.cpp APPEND PROPERTY
+             OBJECT_DEPENDS "${COLMAP_ODOMETRY_DIR}/src/deep_features.h")
+
 # -------------------------------------------------------------- executables --
 # Upstream colmap-odometry executable, built unchanged from the submodule.
 add_executable(colmap_odometry "${COLMAP_ODOMETRY_SOURCE}")
@@ -82,6 +97,30 @@ target_link_libraries(cslam_vloop PRIVATE cslam_vloop_module)
 add_executable(cslam_pgo apps/cslam_pgo.cpp)
 target_link_libraries(cslam_pgo PRIVATE cslam_pgo_module)
 
+# Module 5 standalone: relocalization of a query image in a LiDAR map.
+add_executable(cslam_reloc apps/cslam_reloc.cpp)
+target_link_libraries(cslam_reloc PRIVATE cslam_reloc_module)
+
 # Full pipeline: all modules in one process, on parallel threads.
 add_executable(colmap_slam apps/colmap_slam.cpp)
 target_link_libraries(colmap_slam PRIVATE cslam_odometry_module cslam_vloop_module cslam_pgo_module)
+
+# ------------------------------------------------------------------- export --
+# The libraries can be used from this build folder by other CMake projects
+# (e.g. the ROS 2 package in ../ros), without installing or copying them:
+#   find_package(cslam REQUIRED CONFIG PATHS /path/to/c++/build NO_DEFAULT_PATH)
+#   target_link_libraries(my_node cslam::cslam_odometry_module)
+export(TARGETS cslam_core cslam_odometry_module cslam_vloop_module cslam_pgo_module
+               cslam_reloc_module
+       NAMESPACE cslam:: FILE "${CMAKE_CURRENT_BINARY_DIR}/cslamTargets.cmake")
+# The static libraries link these dependencies (found here the same way).
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cslamConfig.cmake" "\
+include(CMakeFindDependencyMacro)
+find_dependency(OpenCV)
+find_dependency(Threads)
+find_dependency(Eigen3 NO_MODULE)
+find_dependency(PoseLib)
+find_dependency(GTSAM)
+find_dependency(E57Format)
+include(\"\${CMAKE_CURRENT_LIST_DIR}/cslamTargets.cmake\")
+")

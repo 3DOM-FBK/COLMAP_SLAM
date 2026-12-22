@@ -1,0 +1,61 @@
+# Configuration of the COLMAP-SLAM tests (run_tests.py). See README.md.
+
+# EuRoC sequences, each with the calibration files to use. Relative paths are
+# from the folder of this file.
+#   path         sequence folder, with mav0/ (directly or in one subfolder, e.g.
+#                MH_01_easy/MH_01_easy/mav0): images and ground truth
+#                (state_groundtruth_estimate0/data.csv). ROS also needs a bag in
+#                the folder: <name>_ros2/ (ROS 2), or <name>.bag (ROS 1,
+#                converted once to <name>_ros2/ next to it), otherwise one is
+#                written from the images in the results folder.
+#   calibration  camera intrinsics (all versions), format of calibration/
+#   rig          C++ / ROS rig: pose of cam1 in the cam0 frame (p_cam0 = R p_cam1 + t),
+#                as calibration/camera_rig_*.yaml
+#   python_rig   Python rig: cam1_from_cam0 (p_cam1 = R p_cam0 + t), the inverse
+#   python_config  (optional) Python config for this dataset, instead of python.config
+datasets:
+  - path: /home/threedom/Desktop/github_lcmrl/cslam/assets/machine_hall/MH_01_easy
+    calibration: ./calibration_euroc.yaml
+    rig: ./camera_rig_euroc.yaml
+    python_rig: ./python_camera_rig_euroc.yaml
+  # - path: /home/threedom/Desktop/github_lcmrl/cslam/assets/machine_hall/MH_02_easy
+  #   calibration: ../calibration/calibration_euroc.yaml
+  #   rig: ../calibration/camera_rig_euroc.yaml
+  #   python_rig: calibration/python_camera_rig_euroc.yaml
+
+# Code versions to test: python, cpp, ros
+implementations: [python,cpp,ros]
+
+# odometry: visual odometry only. slam: odometry + loop closure + pose graph
+# (C++ and ROS only; the Python version has no loop closure).
+modes: [odometry,slam]
+
+# Local features: one or more (each dataset is run with each of them,
+# results in <output_dir>/<dataset>_<features>/), the same for every version
+# where available:
+#   orb         python, cpp, ros
+#   superpoint  python (MagicLeap weights, as config/config_euroc.yaml), cpp, ros (open weights)
+#   aliked      python, cpp, ros
+#   sift, xfeat cpp, ros
+features: [aliked,sift,orb,superpoint,xfeat]
+num_features: 2000         # features extracted per image
+
+python:
+  # Base config of the Python version; the test overrides features, number of
+  # features, min_solver and the frame range (all frames). A copy with the test
+  # settings is written to the results folder (python_config.yaml).
+  config: ./python_config_euroc.yaml
+  min_solver: true         # colmap-odometry minimal solver (general.min_solver)
+
+cpp_ros:                   # C++ and ROS (same code)
+  pnp: poselib             # opencv | poselib
+  # ROS bag playback rate. auto: from the speed of the C++ odometry on the same
+  # dataset + features (about 1.0 for orb, 0.4 for superpoint), so the ROS
+  # node keeps up with the bag; or a number. A ROS run that drops frames fails.
+  ros_rate: auto
+
+# Results folder (relative to this file): one folder per dataset + features
+# (generated config / calibration files, trajectories, logs, ATE), and the
+# report (report.pdf). Runs that already have a result there are skipped
+# (run_tests.py --force to run them again).
+output_dir: results

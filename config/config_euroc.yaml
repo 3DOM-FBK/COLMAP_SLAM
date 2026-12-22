@@ -3,7 +3,7 @@ general:
     log: True
     frames_range: [10, 1000] # -1 means all frames, 50 for tests
     save_keyframes: False
-    min_solver: False
+    min_solver: True
     no_stereo_constraint_in_local_ba: True # Run default solver in local BA
     clean_db: False
 

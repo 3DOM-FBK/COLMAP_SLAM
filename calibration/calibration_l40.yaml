@@ -1,0 +1,26 @@
+# SHARE SLAM S20 / Topogeos L40 (dataset assets/L40_altezzauomo_narcisosordo):
+# undistorted cameras, for the relocalization module (cslam_reloc).
+#
+# Intrinsics: PINHOLE [fx, fy, cx, cy] of the undistorted images, from
+# undistort/{left,right}_undistort_intrinsic.txt.
+#
+# body_rotation / body_translation: pose of the camera in the body frame of
+# trajectory.las (p_body = R * p_cam + t, quaternion [x, y, z, w]; camera axes
+# x right, y down, z forward). Not given by the scanner software: estimated as
+# the mean of T_world_body(t_image)^-1 * T_world_cam over the 158 images of
+# each camera, with T_world_cam from undistort/ImgPose.txt and T_world_body
+# interpolated in trajectory.las at the image time (spread 0.1-0.2 deg, 2 mm).
+cam0:
+  model: PINHOLE
+  width: 6214
+  height: 8285
+  params: [1475.5705566406, 1475.0928955078, 3107.0, 4142.5]
+  body_rotation: [0.6261849383303648, -0.03219094939506428, 0.33697203500273326, -0.7023574683958008]
+  body_translation: [0.036068218008835, 0.020908901801790954, -0.02982634603309532]
+cam1:
+  model: PINHOLE
+  width: 6558
+  height: 8744
+  params: [1480.4869384766, 1480.8614501953, 3279.0, 4372.0]
+  body_rotation: [0.021162185035618803, -0.6218998685154159, 0.7158563464344867, -0.3167686959509972]
+  body_translation: [0.03880660686398697, -0.08253097299273622, -0.04668047390867856]

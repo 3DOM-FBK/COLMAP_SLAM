@@ -18,8 +18,8 @@ from pyquaternion import Quaternion
 
 from trajectory_io import write_trajectory
 
-ROOT = Path(__file__).resolve().parent
-COLMAP_ODOMETRY = ROOT / "third_party" / "colmap-odometry"
+ROOT = Path(__file__).resolve().parent.parent  # repo root
+COLMAP_ODOMETRY = ROOT / "third_party" / "colmap-odometry" / "python"
 
 DEFAULT_IMAGES = ROOT / "assets" / "sample_carla_dataset"
 DEFAULT_CONFIG = ROOT / "config" / "config_carla.yaml"

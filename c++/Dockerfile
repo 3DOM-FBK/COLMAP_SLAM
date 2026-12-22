@@ -79,7 +79,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgtsam-dev \
     && rm -rf /var/lib/apt/lists/* \
     && ar rc /usr/lib/x86_64-linux-gnu/libCppUnitLite.a
 
-# 5. Work folder: the repository is mounted at /workspace by run_docker.sh
+# 5. libE57Format (pinned release, built from source; Ubuntu has no package)
+#    and Xerces-C, which it needs: the relocalization module reads E57 point
+#    clouds (and LAS, with its own reader).
+ARG E57FORMAT_VERSION=v3.4.1
+RUN apt-get update && apt-get install -y --no-install-recommends libxerces-c-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 --branch ${E57FORMAT_VERSION} https://github.com/asmaloney/libE57Format.git /tmp/libE57Format \
+    && cmake -S /tmp/libE57Format -B /tmp/libE57Format/build -DCMAKE_BUILD_TYPE=Release \
+        -DE57_BUILD_TEST=OFF -DE57_BUILD_SHARED=ON -DCMAKE_INSTALL_PREFIX=/usr/local \
+    && cmake --build /tmp/libE57Format/build -j"$(nproc)" \
+    && cmake --install /tmp/libE57Format/build \
+    && ldconfig \
+    && rm -rf /tmp/libE57Format
+
+# 6. Work folder: the repository is mounted at /workspace by run_docker.sh
 WORKDIR /workspace/c++
 
 CMD ["bash"]

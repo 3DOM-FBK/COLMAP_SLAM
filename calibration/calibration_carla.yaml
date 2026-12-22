@@ -1,13 +1,13 @@
-# Width and height must be the same for each camera
-
+# CARLA sample dataset (assets/sample_carla_dataset), PINHOLE intrinsics per
+# camera: params = [fx, fy, cx, cy]. Same values as ../../calibration/calibration_carla.yaml
+# (zero distortion), in the format of the C++ colmap-odometry.
 cam0:
-  model: OPENCV
+  model: PINHOLE
   width: 1920
   height: 1080
-  params: [960.000000, 960.000000, 960.000000, 540.000000, 0.000000, 0.000000, 0.000000, 0.000000]
-
+  params: [960.0, 960.0, 960.0, 540.0]
 cam1:
-  model: OPENCV
+  model: PINHOLE
   width: 1920
   height: 1080
-  params: [960.000000, 960.000000, 960.000000, 540.000000, 0.000000, 0.000000, 0.000000, 0.000000]
+  params: [960.0, 960.0, 960.0, 540.0]

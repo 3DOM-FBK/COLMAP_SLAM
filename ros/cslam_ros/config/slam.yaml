@@ -1,0 +1,61 @@
+# Parameters of the COLMAP-SLAM node (cslam_ros slam_node).
+# The calibration files, the mono / stereo mode and loop_closure are launch
+# arguments (slam.launch.py); the options below have the same meaning as the
+# command-line options of the C++ executables (c++/apps/cli.h).
+/**:
+  ros__parameters:
+    # ------------------------------------------------ odometry (colmap-odometry)
+    detector: orb              # orb | sift | aliked | xfeat | superpoint
+    num_features: 2000         # features per image
+    scale: 1.0                 # resize images by this before feature extraction
+    pnp: opencv                # opencv | poselib
+    models_dir: ""             # learned features: ONNX models ("" = colmap-odometry's c++/models)
+    feature_device: cuda       # learned features: cuda (CPU fallback) | cpu
+    geometric_check: false     # RANSAC essential matrix on the matches before triangulation
+    parallel_cameras: true     # stereo: cam0 and cam1 features on two threads
+    opencv_threads: true       # OpenCV internal multi-threading
+
+    # keyframes: a new one when the pose moved by one of these (0 = off)
+    kf_min_translation: 1.0    # metres (stereo) / odometry units (mono)
+    kf_min_rotation_deg: 10.0
+    kf_max_frame_gap: 10
+
+    # mono only: constant-velocity check
+    motion_check: true
+    cv_max_rotation_deg: 10.0
+    cv_max_translation: 0.7
+
+    # ---------------------------------------------- vloop-detector (loop closure)
+    netvlad_model: ""          # "" = c++/models/netvlad_pitts30k.onnx
+    vloop_device: cuda         # cuda (CPU fallback) | cpu
+    vloop_scale: 0.5           # NetVLAD input = keyframe image resized by this
+    vloop_threads: 4           # NetVLAD CPU threads, on the CPU (0 = all cores)
+    loop_similarity: 0.45      # cosine similarity for a tentative loop
+    loop_exclude: 30           # never match the last N keyframes
+    loop_verify: true          # verify tentative loops (local matching + resection, stereo)
+    loop_inliers: 20           # resection inliers for a verified loop
+    loop_reproj: 2.0           # resection RANSAC threshold, pixels
+    loop_ratio_test: 0.8       # Lowe's ratio for the local-feature matching
+
+    # ----------------------------------------------------- pose graph (iSAM2)
+    # standard deviations of the relative-pose observations
+    odom_sigma_rot: 0.01       # odometry rotation, rad
+    odom_sigma_trans: 0.05     # odometry translation, m
+    lost_sigma_rot: 1.0        # frames whose pose was not estimated
+    lost_sigma_trans: 10.0
+    loop_sigma_rot: 0.02       # loop rotation, rad
+    loop_sigma_trans: 0.1      # loop translation, m
+    loop_cauchy: 1.0           # robust kernel scale for loops, 0 = none
+    odom_rel_trans: 0.05       # mono: odometry translation sigma, fraction of the step
+    odom_sigma_scale: 0.05     # mono: per-frame drift of the log-scale
+    optimized_publish_period: 0.5  # s, ~/path_optimized (and at once after a loop)
+
+    # -------------------------------------------------------------------- ROS
+    world_frame: odom          # first cam0 frame (optical: x right, y down, z forward)
+    camera_frame: cam0
+    publish_tf: true
+    best_effort: true          # subscription QoS (works with cameras and bags)
+    approximate_sync: false    # stereo: exact timestamps (false) or approximate
+    sync_queue: 10
+    max_queue: 100             # frames waiting for the odometry; more are dropped
+    output_dir: ""             # if set: trajectory files, keyframes.txt, loops.txt written here

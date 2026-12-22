@@ -66,6 +66,19 @@ struct OdometryModule::Impl {
             throw std::runtime_error("pnp must be opencv or poselib");
         }
 
+        streaming = options.dataset_dir.empty();
+        if (streaming) {
+            mono = options.rig_file.empty();  // images come from process()
+        } else {
+            listDataset();
+        }
+
+        solver = options.pnp == "poselib" ? co::PnPSolver::PoseLib : co::PnPSolver::OpenCV;
+        initOdometry();
+    }
+
+    // Images of dataset_dir (not streaming): names, subdir, mono.
+    void listDataset() {
         dataset = options.dataset_dir;
         // dataset/cam0/<image> or dataset/cam0/data/<image> (EuRoC). colmap-odometry
         // loads dataset/cam0/<name>, so it gets "data/<image>" in the second case.
@@ -90,8 +103,10 @@ struct OdometryModule::Impl {
         if (!mono && imageSubdir(options.dataset_dir, "cam1") != subdir) {
             throw std::runtime_error("cam0 and cam1 have different folder layouts");
         }
+    }
 
-        solver = options.pnp == "poselib" ? co::PnPSolver::PoseLib : co::PnPSolver::OpenCV;
+    // Calibration, feature detectors and colmap-odometry.
+    void initOdometry() {
         if (!options.opencv_threads) cv::setNumThreads(1);
         calib = co::loadCalibration(options.calibration_file, mono ? "" : options.rig_file,
                                     options.scale);
@@ -112,6 +127,57 @@ struct OdometryModule::Impl {
                          "stereo matching", "two-view matching (mono)",
                          "geometric verification (essential)", "triangulation + filtering",
                          "visualization"});
+    }
+
+    // Streaming: as colmap-odometry's processImage() for an image in memory:
+    // grayscale, resize by `scale`, features. The image is copied (keyframes
+    // keep it, the caller may reuse its buffer).
+    void extractFeatures(const cv::Mat& in, cv::Feature2D& detector, cv::Mat& img,
+                         std::vector<cv::KeyPoint>& kp, cv::Mat& desc) {
+        {
+            co::ScopedTimer t(timings, "image load + resize (per img)");
+            if (in.depth() != CV_8U) throw std::runtime_error("process(): images must be 8-bit");
+            if (in.channels() == 1) img = in.clone();
+            else if (in.channels() == 3) cv::cvtColor(in, img, cv::COLOR_BGR2GRAY);
+            else if (in.channels() == 4) cv::cvtColor(in, img, cv::COLOR_BGRA2GRAY);
+            else throw std::runtime_error("process(): images must have 1, 3 or 4 channels");
+            if (options.scale != 1.0) {
+                cv::resize(img, img, cv::Size(), options.scale, options.scale, cv::INTER_AREA);
+            }
+        }
+        co::ScopedTimer t(timings, "feature extraction (per img)");
+        detector.detectAndCompute(img, cv::noArray(), kp, desc);
+    }
+
+    // One frame with its images and features loaded: colmap-odometry step,
+    // motion model, keyframe selection, callbacks. Shared by run() and process().
+    FrameResult track(co::Frame& frame, std::size_t frame_index, int64 start_ticks,
+                      const OdometryCallbacks& callbacks, co::StepResult& step) {
+        step = mono ? mono_vo->process(frame) : stereo_vo->process(frame);
+
+        FrameResult r;
+        r.time_ms = (cv::getTickCount() - start_ticks) * 1000.0 / cv::getTickFrequency();
+        r.frame_index = frame_index;
+        r.name = frame.name;
+        r.T_world_cam = step.T_world_cam;
+        r.pose_updated = step.pose_updated;
+        r.status = step.status;
+        r.num_points = step.num_points;
+        r.num_inliers = step.num_inliers;
+        applyMotionModel(r);
+
+        ++frames_since_kf;
+        if (isKeyframe(r)) {
+            r.is_keyframe = true;
+            r.keyframe_id = next_kf_id;
+            KeyframePtr kf = makeKeyframe(frame, step, r);
+            ++next_kf_id;
+            last_kf_pose = r.T_world_cam;
+            frames_since_kf = 0;
+            if (callbacks.on_keyframe) callbacks.on_keyframe(std::move(kf));
+        }
+        if (callbacks.on_frame) callbacks.on_frame(r);
+        return r;
     }
 
     // First image, then whenever the pose moved enough since the last keyframe.
@@ -165,7 +231,8 @@ struct OdometryModule::Impl {
         kf->id = next_kf_id;
         kf->frame_index = r.frame_index;
         kf->name = r.name;
-        kf->image_path = (dataset / "cam0" / subdir / r.name).string();
+        // Streaming: no file on disk.
+        kf->image_path = streaming ? std::string() : (dataset / "cam0" / subdir / r.name).string();
         kf->image_scale = options.scale;
         kf->T_world_cam = r.T_world_cam;
         kf->K = calib.K0;
@@ -185,6 +252,9 @@ struct OdometryModule::Impl {
     }
 
     OdometryOptions options;
+    bool streaming = false;          // dataset_dir empty: images from process()
+    std::size_t next_stream_index = 0;  // streaming: frame_index of the next frame
+    cv::Size stream_image_size;      // streaming: size of the first (scaled) cam0 image
     std::filesystem::path dataset;
     std::vector<std::string> names;  // images to process (the selected interval)
     std::string subdir;              // "" or "data" (EuRoC): dataset/cam0/subdir/name
@@ -216,6 +286,7 @@ void OdometryModule::stop() { impl_->stop_requested = true; }
 bool OdometryModule::isMono() const { return impl_->mono; }
 
 cv::Size OdometryModule::imageSize() const {
+    if (impl_->streaming) return impl_->stream_image_size;
     const cv::Mat first = cv::imread((impl_->dataset / "cam0" / impl_->subdir / impl_->names.front()).string(),
                                      cv::IMREAD_GRAYSCALE);
     if (first.empty()) return {};
@@ -227,6 +298,7 @@ void OdometryModule::printTimings() const { impl_->timings.print("frame total");
 std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
     Impl& m = *impl_;
     const OdometryOptions& o = m.options;
+    if (m.streaming) throw std::runtime_error("run() needs dataset_dir (streaming: use process())");
     std::cout << "Images: " << m.names.size() << " (" << m.names.front() << " .. "
               << m.names.back() << "), scale: " << o.scale << ", mode: "
               << (m.mono ? "mono (arbitrary scale)" : "stereo") << ", PnP: " << o.pnp
@@ -254,31 +326,9 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
             continue;
         }
         frame.name = name;
-        const co::StepResult step = m.mono ? m.mono_vo->process(frame) : m.stereo_vo->process(frame);
+        co::StepResult step;
+        const FrameResult r = m.track(frame, m.first_index + i, start_ticks, callbacks, step);
         ++processed;
-
-        FrameResult r;
-        r.time_ms = (cv::getTickCount() - start_ticks) * 1000.0 / cv::getTickFrequency();
-        r.frame_index = m.first_index + i;
-        r.name = name;
-        r.T_world_cam = step.T_world_cam;
-        r.pose_updated = step.pose_updated;
-        r.status = step.status;
-        r.num_points = step.num_points;
-        r.num_inliers = step.num_inliers;
-        m.applyMotionModel(r);
-
-        ++m.frames_since_kf;
-        if (m.isKeyframe(r)) {
-            r.is_keyframe = true;
-            r.keyframe_id = m.next_kf_id;
-            KeyframePtr kf = m.makeKeyframe(frame, step, r);
-            ++m.next_kf_id;
-            m.last_kf_pose = r.T_world_cam;
-            m.frames_since_kf = 0;
-            if (callbacks.on_keyframe) callbacks.on_keyframe(std::move(kf));
-        }
-        if (callbacks.on_frame) callbacks.on_frame(r);
 
         if (o.gui) {
             co::ScopedTimer t(m.timings, "visualization");
@@ -306,6 +356,44 @@ std::size_t OdometryModule::run(const OdometryCallbacks& callbacks) {
                   << " poses replaced\n";
     }
     return processed;
+}
+
+FrameResult OdometryModule::process(const cv::Mat& img0, const cv::Mat& img1,
+                                    const std::string& name, const OdometryCallbacks& callbacks) {
+    Impl& m = *impl_;
+    if (!m.streaming) throw std::runtime_error("process() needs an empty dataset_dir (streaming)");
+    if (img0.empty()) throw std::runtime_error("process(): empty cam0 image");
+    if (!m.mono && img1.empty()) throw std::runtime_error("process(): stereo needs the cam1 image");
+
+    cv::TickMeter timer;
+    timer.start();
+    const int64 start_ticks = cv::getTickCount();
+
+    // Images and features, cam1 on a second thread as in loadFrame().
+    co::Frame frame;
+    frame.name = name;
+    {
+        co::ScopedTimer t(m.timings, "load + features (all cameras)");
+        auto cam0 = [&] { m.extractFeatures(img0, *m.detector0, frame.img0, frame.kp0, frame.desc0); };
+        auto cam1 = [&] { m.extractFeatures(img1, *m.detector1, frame.img1, frame.kp1, frame.desc1); };
+        if (m.mono) {
+            cam0();
+        } else if (m.options.parallel_cameras) {
+            auto future1 = std::async(std::launch::async, cam1);
+            cam0();
+            future1.get();
+        } else {
+            cam0();
+            cam1();
+        }
+    }
+    if (m.stream_image_size.empty()) m.stream_image_size = frame.img0.size();
+
+    co::StepResult step;
+    const FrameResult r = m.track(frame, m.next_stream_index++, start_ticks, callbacks, step);
+    timer.stop();
+    m.timings.add("frame total", timer.getTimeMilli());
+    return r;
 }
 
 }  // namespace cslam

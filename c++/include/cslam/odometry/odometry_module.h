@@ -17,6 +17,8 @@ namespace cslam {
 struct OdometryOptions {
     // Input: dataset_dir/cam0/ (and dataset_dir/cam1/ for stereo), images with
     // matching file names. Mono when cam1/ is missing or empty.
+    // Empty = streaming: no files, the caller passes the images to process()
+    // (e.g. the ROS node). Mono when rig_file is empty, stereo otherwise.
     std::string dataset_dir;
     std::string calibration_file;  // PINHOLE intrinsics per camera
     std::string rig_file;          // pose of cam1 in the cam0 frame (stereo only)
@@ -101,11 +103,21 @@ public:
     // thread when gui is on). Returns the number of images processed.
     std::size_t run(const OdometryCallbacks& callbacks);
 
+    // Streaming (dataset_dir empty): processes one frame given in memory, as
+    // run() does for one image of the sequence, and calls the callbacks.
+    // img0 = cam0 image, img1 = cam1 image (stereo; ignored in mono), any
+    // OpenCV 8-bit type (grayscale, BGR or BGRA). `name` identifies the frame
+    // (FrameResult::name, Keyframe::name), e.g. its timestamp. Not thread-safe:
+    // call it from one thread. Throws std::runtime_error on invalid images.
+    FrameResult process(const cv::Mat& img0, const cv::Mat& img1, const std::string& name,
+                        const OdometryCallbacks& callbacks);
+
     // Asks run() to return after the current image. Thread-safe.
     void stop();
 
     bool isMono() const;
     // Size of the keyframe images (first cam0 image, resized by `scale`).
+    // Streaming: empty until the first frame is processed.
     cv::Size imageSize() const;
     // Per-stage timing table (colmap-odometry --report).
     void printTimings() const;

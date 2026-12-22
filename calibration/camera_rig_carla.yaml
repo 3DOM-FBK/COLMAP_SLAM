@@ -1,7 +1,10 @@
+# CARLA sample dataset: pose of each camera in the cam0 frame, as the C++
+# colmap-odometry expects it: p_cam0 = R * p_cam1 + t, quaternion [x, y, z, w].
+# ../../calibration/camera_rig_carla.yaml stores the inverse (COLMAP
+# camera-from-rig, t = -1.40), so the sign of the translation is flipped here.
 cam0:
   rotation: [0.0, 0.0, 0.0, 1.0]
   translation: [0.0, 0.0, 0.0]
-
 cam1:
   rotation: [0.0, 0.0, 0.0, 1.0]
-  translation: [-1.40, 0.0, 0.0]
+  translation: [1.40, 0.0, 0.0]

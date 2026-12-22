@@ -1,0 +1,92 @@
+# rviz2 layout of slam.launch.py (the launch file adds the cam0 image).
+# Odometry path green, optimized path orange, loops: verified blue, tentative yellow.
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+    Property Tree Widget:
+      Expanded: ~
+      Splitter Ratio: 0.5
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Enabled: true
+      Name: Grid
+      Cell Size: 1
+      Plane Cell Count: 30
+      Reference Frame: map
+    - Class: rviz_default_plugins/Path
+      Enabled: true
+      Name: Odometry path
+      Color: 25; 255; 0
+      Line Style: Lines
+      Topic:
+        Value: /cslam/path
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/Path
+      Enabled: true
+      Name: Optimized path
+      Color: 255; 140; 0
+      Line Style: Billboards
+      Line Width: 0.03
+      Topic:
+        Value: /cslam/path_optimized
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Loops
+      Topic:
+        Value: /cslam/loops
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/PoseArray
+      Enabled: true
+      Name: Keyframes
+      Shape: Axes
+      Axes Length: 0.3
+      Axes Radius: 0.02
+      Topic:
+        Value: /cslam/keyframes
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/TF
+      Enabled: true
+      Name: TF
+      Marker Scale: 1
+      Show Names: true
+      Show Axes: true
+      Show Arrows: false
+  Enabled: true
+  Global Options:
+    Background Color: 48; 48; 48
+    Fixed Frame: map
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 15
+      Name: Current View
+      Target Frame: map
+      Pitch: 0.8
+      Yaw: 3.9
+      Value: Orbit (rviz)
+    Saved: ~
+Window Geometry:
+  Height: 900
+  Width: 1400
+  X: 50
+  Y: 50

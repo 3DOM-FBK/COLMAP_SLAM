@@ -153,6 +153,37 @@ Mono is chaotic: on 100–600, a single replaced pose (frame 462) is enough to c
 
 The standalone `cslam_pgo` only sees `trajectory.txt`. It recognizes lost frames (pose equal to the previous one) but not constant-velocity poses, so it gives them normal odometry edges.
 
+### Relocalization (`cslam_reloc`)
+
+An independent module, not yet connected to the others: it localizes a single image in a LiDAR map built by a scanner (SHARE SLAM / Topogeos L40 format).
+
+```bash
+./build/cslam_reloc --points3D_las CLOUD.e57 --cam0_undistorted DIR [--cam1_undistorted DIR] \
+    --trajectory_las trajectory.las --query_image query.jpg --calibration calibration/calibration_l40.yaml --gui
+```
+
+- **Inputs:**
+  - **Point cloud:** `.las` (uncompressed, its own reader) or `.e57` (libE57Format). It is reduced to one point per 2 cm voxel (`--voxel`).
+  - **Trajectory:** `trajectory.las`, one point per epoch with `gps_time` and the extra bytes `roll`, `pitch`, `yaw`, with R = Rz(yaw)·Ry(pitch)·Rx(roll).
+  - **Images:** undistorted images; each camera folder also holds `*ImgTime.txt` (`index time`).
+  - **Calibration:** each camera's intrinsics and its mounting on the scanner body. The mounting isn't in the scanner's files: in `calibration_l40.yaml` it is estimated from the image poses the scanner software exports (`undistort/ImgPose.txt`). It is constant to 0.1–0.2° and 2 mm.
+- **Gallery:** each image's pose is the trajectory interpolated at the image time, times the camera mounting. For every image:
+  - a NetVLAD descriptor;
+  - SuperPoint keypoints (open-source weights), on the image resized by `--scale` (0.2: from 51 MP to 2 MP);
+  - for each keypoint, the 3D point of the cloud seen there, from a depth buffer of the cloud projected into the image.
+- **Query:** the `--top-k` (10) most similar gallery images by NetVLAD are tried. Each is matched with SuperPoint (ratio test 0.9), and the query is resected on the matched 3D points (PoseLib LO-RANSAC, 3 px, at least 20 inliers). The candidate with the most inliers wins.
+- **Output:** `query_pose.txt`, in the world coordinates of the inputs (camera to world), and the viewer images `reloc_map.png` and `reloc_matches.png`; windows with `--gui`.
+  - **Map window:** a top view of the cloud with the gallery cameras, the candidates, the chosen image, the query pose and the ground truth.
+  - **Matches window:** query | chosen gallery image.
+- **Testing:** `--exclude NAME` leaves a gallery image out, so that it can be used as the query. `--ground-truth NAME` prints and draws the error against that image's pose.
+
+On `assets/L40_altezzauomo_narcisosordo/example`, with `query.jpg` (= `left_00010.jpg`, excluded from the gallery):
+- **Data:** 157 gallery images and 23.5 M cloud points (39.8 M in the E57).
+- **Time:** about 1–2 minutes to build the gallery; under 2 s to localize.
+- **Result:** localized on `left_00011` with 33 inliers, **0.18 m and 0.58°** from the true pose.
+
+NetVLAD ranks the true neighbours only 4th–6th here, which is why 10 candidates are tried. A scale above 0.2 does not fit a 4 GB GPU next to NetVLAD.
+
 ## Layout
 
 ```
@@ -166,19 +197,21 @@ c++/
 │   ├── viewer.h                 trajectory window (frames, keyframes, loops)
 │   ├── odometry/odometry_module.h
 │   ├── vloop/                   netvlad.h, vloop_detector.h
-│   └── pgo/pose_graph.h
-├── src/                         core/, odometry/, vloop/, pgo/
+│   ├── pgo/pose_graph.h
+│   └── reloc/                   relocalizer.h, point_cloud.h, trajectory.h, reloc_viewer.h
+├── src/                         core/, odometry/, vloop/, pgo/, reloc/
 ├── apps/
 │   ├── cli.h                    command-line options
 │   ├── cslam_odometry.cpp       module 1 standalone
 │   ├── cslam_vloop.cpp          module 2 standalone
 │   ├── cslam_pgo.cpp            module 3 standalone
+│   ├── cslam_reloc.cpp          relocalization in a LiDAR map (standalone)
 │   └── colmap_slam.cpp          all modules, in parallel
 ├── models/                      NetVLAD export (export_netvlad.py, Dockerfile.export)
 ├── tools/make_fake_gnss.py      fake GNSS file from the CARLA ground truth
 ├── deps/                        optional local copy of the ONNX Runtime package
 ├── test/                        EuRoC test: run_machine_hall.sh, evo, LaTeX report
-└── calibration/                 CARLA and EuRoC, in the C++ colmap-odometry format
+└── calibration/                 CARLA, EuRoC and other cameras; calibration_l40.yaml for relocalization
 ```
 
 ## Build
@@ -362,3 +395,12 @@ Results are in `test/results/MH_01_easy_sift*/`. `test/report.pdf` covers ORB 20
 | `trajectory_optimized_enu.txt` | with `--gnss`: the same, in ENU |
 | `keyframes.txt` | image name of every keyframe, one per line (the line number is the keyframe id) |
 | `loops.txt` | loops: `query_id match_id query_name match_name similarity verified matches inliers tx ty tz qw qx qy qz`. The pose is `T_query_match` (`p_query = T * p_match`), and it is meaningful only when `verified` is 1 |
+
+## Relocalization
+
+```
+D=../assets/L40_altezzauomo_narcisosordo/example
+./build/cslam_reloc --points3D_las $D/2026-09-29_09-53-03_PointCloud_colorized.e57 \
+    --cam0_undistorted $D/left --trajectory_las $D/trajectory.las --query_image $D/query.jpg \
+    --calibration calibration/calibration_l40.yaml --gui
+```

@@ -1,13 +1,18 @@
-# Width and height must be the same for each camera
-
+# EuRoC MAV dataset (Machine Hall, Vicon Room), VI-Sensor cam0 / cam1, 752x480.
+# From mav0/cam0/sensor.yaml and mav0/cam1/sensor.yaml.
+#
+# COLMAP OPENCV model: params = [fx, fy, cx, cy, k1, k2, p1, p2]
+# (radial-tangential distortion). cslam undistorts the ORB keypoints with
+# these coefficients before the odometry step.
 cam0:
   model: OPENCV
   width: 752
   height: 480
-  params: [458.654000, 457.296000, 367.215000, 248.375000, -0.283408, 0.073959, 0.000194, 0.000018]
-
+  params: [458.654, 457.296, 367.215, 248.375,
+           -0.28340811, 0.07395907, 0.00019359, 1.76187114e-05]
 cam1:
   model: OPENCV
   width: 752
   height: 480
-  params: [458.654000, 457.296000, 367.215000, 248.375000, -0.283408, 0.073959, 0.000194, 0.000018]
+  params: [457.587, 456.134, 379.999, 255.238,
+           -0.28368365, 0.07451284, -0.00010473, -3.55590700e-05]
